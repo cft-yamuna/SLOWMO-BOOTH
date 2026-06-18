@@ -1,0 +1,66 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  @apply bg-[#0b0b12] text-white font-sans antialiased;
+  overflow: hidden;
+}
+
+@layer components {
+  /* Animated cinematic backdrop shared across screens. */
+  .booth-bg {
+    background:
+      radial-gradient(1200px 600px at 20% -10%, rgba(212, 175, 106, 0.18), transparent 60%),
+      radial-gradient(1000px 700px at 110% 110%, rgba(99, 102, 241, 0.18), transparent 55%),
+      linear-gradient(135deg, #0b0b12 0%, #12121c 50%, #0b0b12 100%);
+    background-size: 200% 200%;
+    @apply animate-gradient-pan;
+  }
+
+  /* Soft glassy card. */
+  .glass {
+    @apply bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl shadow-2xl;
+  }
+
+  /* Primary call-to-action button. */
+  .btn-primary {
+    @apply relative inline-flex items-center justify-center gap-2 rounded-full
+      px-10 py-4 text-lg font-semibold tracking-wide text-[#1a1206]
+      bg-gradient-to-r from-gold-light via-gold to-gold-light
+      shadow-[0_10px_40px_-10px_rgba(212,175,106,0.7)]
+      transition-transform duration-200 hover:scale-[1.03] active:scale-[0.98]
+      disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 rounded-full px-8 py-4
+      text-base font-medium text-white/90 border border-white/20
+      bg-white/5 transition-colors duration-200 hover:bg-white/10
+      disabled:opacity-40 disabled:cursor-not-allowed;
+  }
+
+  .heading-serif {
+    @apply font-display font-semibold leading-tight;
+  }
+
+  .shimmer-text {
+    background: linear-gradient(90deg, #f0d9a8 0%, #ffffff 30%, #d4af6a 60%, #f0d9a8 100%);
+    background-size: 200% auto;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    @apply animate-shimmer;
+  }
+}

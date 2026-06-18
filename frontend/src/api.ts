@@ -1,0 +1,61 @@
+/**
+ * Thin client for the SlowMo Booth backend.
+ *
+ * BACKEND defaults to the page host on port 4000 so the booth works when opened
+ * from another device on the LAN, but can be overridden with VITE_BACKEND_URL.
+ */
+const envUrl = import.meta.env.VITE_BACKEND_URL as string | undefined;
+
+export const BACKEND =
+  envUrl && envUrl.trim() !== ''
+    ? envUrl.trim().replace(/\/$/, '')
+    : `${window.location.protocol}//${window.location.hostname}:4000`;
+
+export const WS_URL = BACKEND.replace(/^http/, 'ws') + '/ws';
+
+async function postJson(path: string, body?: unknown) {
+  // Never let a request hang the UI forever (e.g. if the backend is wedged or
+  // was restarted). 15s comfortably covers start/stop, which respond in <5s.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  let res: Response;
+  try {
+    res = await fetch(`${BACKEND}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') {
+      throw new Error('The booth server did not respond. Please try again.');
+    }
+    throw new Error('Could not reach the booth server.');
+  } finally {
+    clearTimeout(timer);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  startRecording(name: string) {
+    return postJson('/api/record/start', { name });
+  },
+  stopRecording() {
+    return postJson('/api/record/stop');
+  },
+  previewUrl() {
+    // Cache-buster forces a fresh MJPEG connection each time we show it.
+    return `${BACKEND}/api/preview?t=${Date.now()}`;
+  },
+  videoFileUrl(filename: string) {
+    return `${BACKEND}/api/video/file/${encodeURIComponent(filename)}`;
+  },
+  downloadUrl(filename: string) {
+    return `${BACKEND}/api/download/${encodeURIComponent(filename)}`;
+  },
+};

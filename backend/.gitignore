@@ -1,0 +1,20 @@
+node_modules/
+dist/
+tmp/
+.env
+*.log
+
+# RIFE (rife-ncnn-vulkan): ship ONLY the model we actually use (rife-v4.6) plus
+# the binary — about 17MB. Exclude the other ~430MB of unused bundled models and
+# the downloaded zip. (Re-include level by level; git can't un-ignore a child of
+# an excluded directory.)
+vendor/*
+!vendor/rife-ncnn-vulkan-20221029-windows
+vendor/rife-ncnn-vulkan-20221029-windows/*
+!vendor/rife-ncnn-vulkan-20221029-windows/rife-ncnn-vulkan.exe
+!vendor/rife-ncnn-vulkan-20221029-windows/vcomp140.dll
+!vendor/rife-ncnn-vulkan-20221029-windows/LICENSE
+!vendor/rife-ncnn-vulkan-20221029-windows/rife-v4.6
+
+# Local fps test scratch
+fps-test.mp4
