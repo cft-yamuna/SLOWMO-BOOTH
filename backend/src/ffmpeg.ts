@@ -14,6 +14,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from './config.js';
 import { bus } from './bus.js';
+import { publishToSupabase, supabaseEnabled } from './supabase.js';
 
 // ---------------------------------------------------------------------------
 // Paths & small helpers
@@ -156,7 +157,17 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
   // Scale by HEIGHT (1080) so portrait previews stay crisp on a tall display;
   // it's a local stream, so we can afford the extra resolution/quality.
   const rot = rotateFilter();
-  const previewVf = (rot ? `${rot},` : '') + 'scale=-2:1080';
+
+  // Drop the capture card's leading SMPTE color-bar ("no signal") frames so the
+  // preview stays blank (showing the "Connecting…" state) until the real feed
+  // locks, instead of flashing the bars. The bars are a fixed high-saturation
+  // pattern (SATAVG ~107); real footage sits well below 90 — the very same
+  // signal the processing pass uses to trim them. Gated on TRIM_COLOR_BARS so
+  // it stays consistent with the final-render behaviour.
+  const dropBars = config.trimColorBars
+    ? 'signalstats,metadata=mode=select:key=lavfi.signalstats.SATAVG:value=90:function=less,'
+    : '';
+  const previewVf = dropBars + (rot ? `${rot},` : '') + 'scale=-2:1080';
 
   const args = [
     ...buildInputArgs(),
@@ -263,9 +274,10 @@ export async function startRecording(name: string): Promise<{ rawPath: string }>
   ensureDirs();
 
   // Make sure the live preview has released the exclusive capture device before
-  // we try to record from it.
+  // we try to record from it. Kept short so recording starts promptly after the
+  // tap; if the device is still briefly busy, the retry loop below covers it.
   stopPreview();
-  await delay(350);
+  await delay(200);
 
   const safe = sanitizeName(name) || 'guest';
   const rawPath = path.join(rawDir(), `raw_${safe}_${stamp()}.mp4`);
@@ -333,10 +345,12 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
   });
 
   // A bad/busy device makes ffmpeg exit almost immediately. Wait a short window
-  // and, if the process already died, surface a friendly error.
+  // and, if the process already died, surface a friendly error. (Capture is
+  // already live during this wait — it only gates how soon we confirm to the UI,
+  // so it's kept brief; a later death is still caught by the close handler below.)
   const settled = await Promise.race([
     spawnError,
-    delay(900).then(() => null),
+    delay(550).then(() => null),
   ]);
 
   if (settled instanceof Error) {
@@ -448,6 +462,56 @@ function probeDuration(file: string): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+// Leading color-bar ("no signal") detection.
+//
+// USB capture cards emit a static, highly-saturated SMPTE color-bar pattern for
+// up to a few seconds after the device is (re)opened, while the HDMI input
+// re-locks. Those bars get baked into the start of the raw recording. We scan
+// the first few seconds' average saturation (SATAVG): bars are a fixed, perfectly
+// static pattern with high saturation (~107), whereas real footage is far lower.
+// Returns the timestamp (seconds) where real footage begins — 0 when there are
+// no bars. Best-effort: any failure resolves to 0 so it can never block a render.
+// ---------------------------------------------------------------------------
+
+function detectLeadInBars(file: string, duration: number): Promise<number> {
+  return new Promise((resolve) => {
+    if (!config.trimColorBars) return resolve(0);
+    const scan = Math.min(6, duration);
+    if (scan < 0.2) return resolve(0);
+
+    const SAT_BARS = 90; // bars ~107; real footage well below this
+    const MAX_TRIM = Math.min(5, duration * 0.6); // safety cap
+
+    const proc = spawn(
+      config.ffmpegPath,
+      ['-hide_banner', '-t', String(scan), '-i', file, '-vf', 'signalstats,metadata=print:file=-', '-f', 'null', '-'],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    let out = '';
+    proc.stdout.on('data', (d) => (out += d.toString()));
+    proc.on('error', () => resolve(0));
+    proc.on('close', () => {
+      // Output interleaves "...pts_time:X..." then "lavfi.signalstats.SATAVG=Y".
+      const tokens = out.match(/pts_time:[0-9.]+|SATAVG=[0-9.]+/g) || [];
+      let t = 0;
+      let firstReal = -1;
+      for (const tok of tokens) {
+        if (tok.startsWith('pts_time:')) t = parseFloat(tok.slice(9));
+        else if (parseFloat(tok.slice(7)) <= SAT_BARS) {
+          firstReal = t;
+          break;
+        }
+      }
+      // No bars (real footage from the first frame), or bars filled the whole
+      // scan window (treat as none rather than risk trimming real content).
+      if (firstReal <= 0.05) return resolve(0);
+      resolve(Math.min(firstReal, MAX_TRIM));
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Build the slow-motion filter_complex.
 //
 // We scale+crop the whole clip to portrait 1080x1920 ONCE, then split it into
@@ -468,6 +532,7 @@ export function buildSlowMoFilter(duration: number): {
 } {
   const {
     slowFactor,
+    normalHead,
     slowDuration,
     outputWidth: W,
     outputHeight: H,
@@ -476,17 +541,18 @@ export function buildSlowMoFilter(duration: number): {
     slowmoStyle,
   } = config;
 
-  const mid = duration / 2;
-  let slowStart = mid - slowDuration / 2;
-  let slowEnd = mid + slowDuration / 2;
-  slowStart = Math.max(0, slowStart);
-  slowEnd = Math.min(duration, slowEnd);
-
-  // Segment list, in order.
-  const segments: Array<{ start: number; end: number; slow: boolean }> = [];
+  // Slow window starts `normalHead` seconds into the ORIGINAL clip and lasts
+  // `slowDuration` seconds; everything before and after plays normal. Clamped so
+  // it stays valid on short clips (where the window would run past the end).
   const EPS = 0.1;
+  const slowStart = Math.max(0, Math.min(normalHead, duration));
+  const slowEnd = Math.min(duration, slowStart + slowDuration);
+
+  // Segment list, in order. The slow segment is dropped if the clip is too short
+  // to fit one (then it plays entirely at normal speed).
+  const segments: Array<{ start: number; end: number; slow: boolean }> = [];
   if (slowStart > EPS) segments.push({ start: 0, end: slowStart, slow: false });
-  segments.push({ start: slowStart, end: slowEnd, slow: true });
+  if (slowEnd - slowStart > EPS) segments.push({ start: slowStart, end: slowEnd, slow: true });
   if (slowEnd < duration - EPS) segments.push({ start: slowEnd, end: duration, slow: false });
 
   const n = segments.length;
@@ -570,10 +636,13 @@ function runProcessing(
   outPath: string,
   filter: string,
   expectedDuration: number,
+  leadIn = 0,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const args = [
       '-y',
+      // Skip any leading color-bar "no signal" frames before the real footage.
+      ...(leadIn > 0 ? ['-ss', leadIn.toFixed(3)] : []),
       '-i', rawPath,
       '-filter_complex', filter,
       '-map', '[out]',
@@ -760,18 +829,40 @@ function runRife(inDir: string, outDir: string, targetFrames: number): Promise<v
  *   3. concat [source head] + [interpolated slow] + [source tail] in one
  *      final GPU encode at outputFps.
  */
-async function processWithRife(rawPath: string, outPath: string, duration: number): Promise<void> {
-  const { slowFactor, slowDuration, outputFps } = config;
+async function processWithRife(rawPath: string, outPath: string, duration: number, leadIn = 0): Promise<void> {
+  const { slowFactor, normalHead, slowDuration, outputFps } = config;
+  // Skip any leading color-bar "no signal" frames. Applied as an input seek to
+  // every rawPath input below so the head/tail and the extracted slow window all
+  // share the same (post-bars) timeline that `duration` describes.
+  const seek = leadIn > 0 ? ['-ss', leadIn.toFixed(3)] : [];
 
-  const mid = duration / 2;
-  const slowStart = Math.max(0, mid - slowDuration / 2);
-  const slowEnd = Math.min(duration, mid + slowDuration / 2);
-  const slowLen = slowEnd - slowStart;
+  // Slow window starts `normalHead` seconds into the ORIGINAL clip and lasts
+  // `slowDuration` seconds; everything before and after plays normal.
   const EPS = 0.1;
+  const slowStart = Math.max(0, Math.min(normalHead, duration));
+  const slowEnd = Math.min(duration, slowStart + slowDuration);
+  const slowLen = slowEnd - slowStart;
   const hasHead = slowStart > EPS;
   const hasTail = slowEnd < duration - EPS;
 
   const prep = prepVf();
+
+  // Clip too short to fit the slow window — just transcode it at normal speed
+  // (no interpolation) so very short captures never fail.
+  if (slowLen <= EPS) {
+    await runFfmpegSimple([
+      '-y',
+      ...seek,
+      '-i', rawPath,
+      '-vf', prep,
+      '-r', String(outputFps),
+      ...videoEncodeArgs('output'),
+      '-pix_fmt', 'yuv420p',
+      '-movflags', '+faststart',
+      outPath,
+    ]);
+    return;
+  }
   const jobDir = path.join(config.tmpDir, 'rife', `${stamp()}_${process.pid}`);
   const inDir = path.join(jobDir, 'in');
   const outDir = path.join(jobDir, 'out');
@@ -784,6 +875,7 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
     bus.status({ type: 'status', message: 'Preparing frames...', progress: 20 });
     await runFfmpegSimple([
       '-y',
+      ...seek,
       '-i', rawPath,
       '-vf', `${prep},trim=start=${slowStart.toFixed(3)}:end=${slowEnd.toFixed(3)},setpts=PTS-STARTPTS`,
       '-fps_mode', 'passthrough',
@@ -801,6 +893,7 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
     const slowImgs = path.join(outDir, '%08d.png');
     const finalArgs = [
       '-y',
+      ...seek,
       '-i', rawPath,
       '-framerate', String(outputFps),
       '-start_number', '1',
@@ -862,11 +955,37 @@ export interface ProcessedVideo {
   filename: string;
   name: string;
   createdAt: number;
+  /** Public Supabase video URL, when cloud sharing is enabled and the upload
+   *  has finished. */
+  shareUrl?: string;
+  /** Cloud-share lifecycle, polled by the Output screen:
+   *   'off'     - Supabase not configured; use the local link.
+   *   'pending' - upload in progress; show "Generating QR…".
+   *   'ready'   - shareUrl is set; show the cloud QR.
+   *   'failed'  - upload failed; fall back to the local link. */
+  shareStatus: 'off' | 'pending' | 'ready' | 'failed';
 }
 
 let latest: ProcessedVideo | null = null;
 export function getLatest(): ProcessedVideo | null {
   return latest;
+}
+
+/**
+ * Background Supabase upload. Runs AFTER the Output screen is already shown, then
+ * patches `latest` with the result so the screen's poll can reveal the QR (or
+ * fall back to the local link on failure). Only patches if `latest` is still the
+ * same video (a newer recording may have superseded it).
+ */
+async function uploadToCloud(outPath: string, name: string, outName: string): Promise<void> {
+  const published = await publishToSupabase(outPath, name, outName);
+  if (latest && latest.filename === outName) {
+    latest = {
+      ...latest,
+      shareUrl: published?.shareUrl,
+      shareStatus: published?.shareUrl ? 'ready' : 'failed',
+    };
+  }
 }
 
 export async function processPipeline(rawPath: string, name: string): Promise<void> {
@@ -882,6 +1001,17 @@ export async function processPipeline(rawPath: string, name: string): Promise<vo
       throw new Error('The recording was too short. Please try again.');
     }
 
+    // Skip any leading color-bar "no signal" frames the capture card baked in
+    // while the HDMI input re-locked, so they never reach the final video.
+    const leadIn = await detectLeadInBars(rawPath, duration);
+    const effDuration = duration - leadIn;
+    if (effDuration < 0.4) {
+      throw new Error('The recording had no usable footage (camera signal never locked). Please try again.');
+    }
+    if (leadIn > 0.05) {
+      console.log(`[process] trimming ${leadIn.toFixed(2)}s of leading color bars (no-signal); ${effDuration.toFixed(2)}s of footage remains.`);
+    }
+
     bus.status({ type: 'status', message: 'Applying slow-motion effect...', progress: 15 });
 
     // Prefer the AI (RIFE) path when selected and available; otherwise use the
@@ -889,18 +1019,26 @@ export async function processPipeline(rawPath: string, name: string): Promise<vo
     if (config.slowmoStyle === 'rife' && rifeAvailable()) {
       const fps = await probeFps(rawPath);
       console.log(`[process] RIFE slow-mo — source ~${fps.toFixed(1)}fps, target output ${config.outputFps}fps`);
-      await processWithRife(rawPath, outPath, duration);
+      await processWithRife(rawPath, outPath, effDuration, leadIn);
     } else {
       if (config.slowmoStyle === 'rife') {
         console.warn(`[process] RIFE selected but not found at "${config.rifeBin}" — falling back to blended slow-mo.`);
       }
-      const { filter, expectedDuration } = buildSlowMoFilter(duration);
-      await runProcessing(rawPath, outPath, filter, expectedDuration);
+      const { filter, expectedDuration } = buildSlowMoFilter(effDuration);
+      await runProcessing(rawPath, outPath, filter, expectedDuration, leadIn);
     }
 
     bus.status({ type: 'status', message: 'Preparing your masterpiece...', progress: 98 });
 
-    latest = { filename: outName, name, createdAt: Date.now() };
+    // Mark the video ready and show the Output screen IMMEDIATELY. The Supabase
+    // upload runs in the background afterwards so it never delays the loading
+    // screen; the Output screen polls /video/latest and shows the QR once it's up.
+    latest = {
+      filename: outName,
+      name,
+      createdAt: Date.now(),
+      shareStatus: supabaseEnabled() ? 'pending' : 'off',
+    };
 
     bus.status({
       type: 'done',
@@ -909,6 +1047,11 @@ export async function processPipeline(rawPath: string, name: string): Promise<vo
       filename: outName,
       name,
     });
+
+    // Fire-and-forget cloud upload — updates `latest` when it finishes/fails.
+    if (supabaseEnabled()) {
+      void uploadToCloud(outPath, name, outName);
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Processing failed unexpectedly.';
     bus.status({ type: 'error', message });

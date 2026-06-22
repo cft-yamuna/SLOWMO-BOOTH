@@ -1,6 +1,8 @@
 node_modules/
 dist/
-.env
 *.log
 tmp/
 .DS_Store
+# Guest recordings must never be committed (the booth writes them to tmp/, but
+# guard against stray copies elsewhere in the repo too).
+*.mp4

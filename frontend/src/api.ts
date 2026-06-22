@@ -41,12 +41,37 @@ async function postJson(path: string, body?: unknown) {
   return data;
 }
 
+/** Cloud-share status for the latest processed video. */
+export interface LatestInfo {
+  ok: boolean;
+  filename?: string;
+  name?: string;
+  shareUrl?: string;
+  shareStatus?: 'off' | 'pending' | 'ready' | 'failed';
+}
+
 export const api = {
   startRecording(name: string) {
     return postJson('/api/record/start', { name });
   },
   stopRecording() {
     return postJson('/api/record/stop');
+  },
+  /** Fire the DOBOT robot's OSC sequence. Best-effort — never throws so it can't
+   *  disrupt the capture flow; resolves to false if the robot is unreachable. */
+  async triggerOsc(): Promise<boolean> {
+    try {
+      const res = await postJson('/api/osc/trigger');
+      return res?.sent === true;
+    } catch {
+      return false;
+    }
+  },
+  /** Metadata for the most recent processed video (includes cloud-share state). */
+  async fetchLatest(): Promise<LatestInfo> {
+    const res = await fetch(`${BACKEND}/api/video/latest`);
+    if (!res.ok) throw new Error(`latest failed (${res.status})`);
+    return res.json();
   },
   previewUrl() {
     // Cache-buster forces a fresh MJPEG connection each time we show it.

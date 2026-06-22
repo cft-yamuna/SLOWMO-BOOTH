@@ -1,12 +1,16 @@
 import { useState, type FormEvent } from 'react';
 
-/** Page 2 — capture the guest's name (required, used in filenames + display). */
+/**
+ * Name screen — shown AFTER capture while the video processes in the background,
+ * so the typing time hides the render wait. The name personalizes the greeting
+ * and download. `onBack` is optional (there's no sensible "back" once recorded).
+ */
 export default function NameEntry({
   onContinue,
   onBack,
 }: {
   onContinue: (name: string) => void;
-  onBack: () => void;
+  onBack?: () => void;
 }) {
   const [value, setValue] = useState('');
   const [touched, setTouched] = useState(false);
@@ -29,6 +33,10 @@ export default function NameEntry({
       >
         <h2 className="heading-serif text-4xl sm:text-5xl">Enter Your Name</h2>
         <p className="mt-3 text-white/55">We'll personalize your slow-motion memory.</p>
+        <p className="mt-2 flex items-center justify-center gap-2 text-sm text-gold-light/80">
+          <span className="h-2 w-2 animate-pulse rounded-full bg-gold" />
+          Your video is processing while you type…
+        </p>
 
         <input
           autoFocus
@@ -48,13 +56,15 @@ export default function NameEntry({
           Continue
         </button>
 
-        <button
-          type="button"
-          onClick={onBack}
-          className="mt-4 text-sm text-white/40 transition hover:text-white/70"
-        >
-          ← Back
-        </button>
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="mt-4 text-sm text-white/40 transition hover:text-white/70"
+          >
+            ← Back
+          </button>
+        )}
       </form>
     </div>
   );

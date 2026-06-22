@@ -3,6 +3,9 @@ import { api } from '../api';
 
 type Phase = 'idle' | 'starting' | 'recording' | 'stopping';
 
+/** Recording auto-stops after this many seconds. */
+const MAX_RECORD_SECONDS = 10;
+
 /**
  * Page 3 — live preview + Capture/End control.
  *
@@ -15,25 +18,37 @@ type Phase = 'idle' | 'starting' | 'recording' | 'stopping';
  *   - Show the backend preview so the guest can frame themselves.
  *   - On "Capture": close the preview stream (releasing the device), then ask
  *     the backend to start FFmpeg recording. Button becomes "End".
- *   - On "End": ask the backend to stop; move to the Processing screen.
+ *   - On "End": ask the backend to stop; the render then runs in the background
+ *     while the guest types their name (onCaptured advances to the name screen).
+ *
+ * The name is collected AFTER capture, so recording starts without one — the
+ * backend names the file "guest_<timestamp>"; the name is used for the greeting
+ * and the personalized download.
  *
  * The browser does NOT record — FFmpeg does.
  */
 export default function Camera({
-  name,
-  onProcessing,
+  onCaptured,
 }: {
-  name: string;
-  onProcessing: () => void;
+  onCaptured: () => void;
 }) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState(false);
   const [previewSrc, setPreviewSrc] = useState('');
+  // False until the FIRST real frame loads. The backend drops the capture card's
+  // leading color-bar frames, so this stays false (showing "Connecting…") until
+  // the genuine feed arrives — no color-bar flash, no black gap.
+  const [previewLoaded, setPreviewLoaded] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  // Transient feedback for the manual robot-trigger button.
+  const [robotMsg, setRobotMsg] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
   const phaseRef = useRef<Phase>('idle');
   const previewRetries = useRef(0);
+  // Always points at the latest handleEnd so the auto-stop timer never calls a
+  // stale closure.
+  const endRef = useRef<() => void>(() => {});
 
   const recording = phase === 'recording' || phase === 'stopping';
 
@@ -41,6 +56,12 @@ export default function Camera({
   useEffect(() => {
     phaseRef.current = phase;
   }, [phase]);
+
+  // Whenever the preview source changes (new connection / retry), we haven't
+  // received a frame yet — reset so the "Connecting…" overlay shows again.
+  useEffect(() => {
+    setPreviewLoaded(false);
+  }, [previewSrc]);
 
   // Reconnect the preview if the device wasn't ready yet (e.g. just released).
   function retryPreview() {
@@ -75,17 +96,31 @@ export default function Camera({
     };
   }, [phase]);
 
+  // Auto-stop the recording after MAX_RECORD_SECONDS. Cleared if the guest ends
+  // early or the phase changes.
+  useEffect(() => {
+    if (phase !== 'recording') return;
+    const id = window.setTimeout(() => endRef.current(), MAX_RECORD_SECONDS * 1000);
+    return () => window.clearTimeout(id);
+  }, [phase]);
+
   async function handleCapture() {
     if (phase !== 'idle') return; // disable repeated clicks
     setError(null);
     setPhase('starting');
 
-    // Close the preview stream so FFmpeg can take the (exclusive) device.
+    // Close the preview stream so FFmpeg can take the (exclusive) device. The
+    // backend also stops the preview and waits for the device to free up, so we
+    // only need a brief beat here for the <img> connection to start closing.
     setPreviewSrc('');
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 120));
 
     try {
-      await api.startRecording(name);
+      // No name yet — it's collected after capture. Backend defaults to "guest".
+      // The DOBOT robot is fired by the BACKEND the moment recording starts (see
+      // /api/record/start) — keeping it server-side avoids a second client round-
+      // trip, so it stays snappy on remote tablets over WiFi.
+      await api.startRecording('');
       setElapsed(0);
       setPhase('recording');
     } catch (err) {
@@ -101,7 +136,7 @@ export default function Camera({
     setPhase('stopping');
     try {
       await api.stopRecording();
-      onProcessing();
+      onCaptured();
     } catch (err) {
       // The stop failed — most often the backend is no longer recording (it was
       // restarted, or the feed dropped). Don't trap on "Ending…": reset to the
@@ -112,6 +147,18 @@ export default function Camera({
       previewRetries.current = 0;
       setPreviewSrc(api.previewUrl());
     }
+  }
+
+  // Keep the auto-stop timer pointed at the current handleEnd.
+  endRef.current = handleEnd;
+
+  // Manually fire the DOBOT robot (for testing/lining up the move). Shows brief
+  // feedback so the operator knows whether the packet reached the robot.
+  async function handleRobotTest() {
+    setRobotMsg('Sending…');
+    const sent = await api.triggerOsc();
+    setRobotMsg(sent ? 'Robot triggered ✓' : 'No response from robot');
+    window.setTimeout(() => setRobotMsg(null), 2500);
   }
 
   return (
@@ -130,14 +177,17 @@ export default function Camera({
             }}
             onLoad={() => {
               setPreviewError(false);
+              setPreviewLoaded(true);
               previewRetries.current = 0;
             }}
             className="h-full w-full object-cover"
           />
         )}
 
-        {/* Preview connecting / unavailable */}
-        {!recording && (!previewSrc || previewError) && (
+        {/* Preview connecting / unavailable. Stays up until the first real frame
+            loads (color-bar frames are dropped by the backend), so there's no
+            bar flash and no black gap during the HDMI re-lock. */}
+        {!recording && (!previewSrc || !previewLoaded || previewError) && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-white/50">
             <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-white/20 border-t-gold" />
             <span className="text-sm">
@@ -156,13 +206,14 @@ export default function Camera({
             <p className="mt-10 text-lg font-medium tracking-wide text-white/80">
               Recording in progress…
             </p>
+            <p className="mt-2 text-sm text-white/40">Stops automatically at {MAX_RECORD_SECONDS}s</p>
           </div>
         )}
 
         {/* Name overlay (top) */}
         <div className="absolute left-0 right-0 top-0 flex items-center justify-between p-5">
           <span className="rounded-full bg-black/40 px-4 py-1.5 text-sm font-medium backdrop-blur-md">
-            🎬 {name}
+            🎬 Strike a pose
           </span>
           {recording && (
             <span className="flex items-center gap-2 rounded-full bg-red-600/90 px-4 py-1.5 text-sm font-semibold">
@@ -202,6 +253,16 @@ export default function Camera({
               className="w-full max-w-xs rounded-full bg-red-600 px-10 py-4 text-lg font-semibold text-white shadow-[0_10px_40px_-10px_rgba(239,68,68,0.8)] transition-transform duration-200 hover:scale-[1.03] active:scale-[0.98] disabled:opacity-60"
             >
               {phase === 'stopping' ? 'Ending…' : '■ End'}
+            </button>
+          )}
+
+          {/* Small manual robot trigger (testing / lining up the arm move). */}
+          {!recording && (
+            <button
+              onClick={handleRobotTest}
+              className="rounded-full border border-white/20 bg-black/30 px-4 py-1.5 text-xs text-white/70 backdrop-blur-md transition-colors hover:bg-white/10 hover:text-white"
+            >
+              {robotMsg ?? '🤖 Trigger Robot'}
             </button>
           )}
         </div>

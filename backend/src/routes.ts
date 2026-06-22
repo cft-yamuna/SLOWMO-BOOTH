@@ -24,6 +24,7 @@ import {
   startPreview,
   PREVIEW_BOUNDARY,
 } from './ffmpeg.js';
+import { triggerRobot } from './osc.js';
 
 export const router = Router();
 
@@ -63,6 +64,11 @@ router.post('/record/start', async (req: Request, res: Response) => {
   try {
     const name = String(req.body?.name ?? '').trim();
     await startRecording(name);
+    // Recording is now live — fire the DOBOT robot from here so the trigger
+    // doesn't need a second client round-trip (snappier on remote tablets over
+    // WiFi). Fire-and-forget + best-effort: never delays the response or blocks
+    // recording, and a robot offline is silently ignored.
+    void triggerRobot();
     res.json({ ok: true, status: 'recording' });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to start recording.';
@@ -82,6 +88,14 @@ router.post('/record/stop', async (_req: Request, res: Response) => {
     const message = err instanceof Error ? err.message : 'Failed to stop recording.';
     res.status(500).json({ ok: false, error: message });
   }
+});
+
+// --- OSC trigger (fire the DOBOT robot sequence over UDP) ------------------
+// Best-effort: always responds 200 with whether the packet was sent, so a robot
+// being offline never surfaces as an error in the capture flow.
+router.post('/osc/trigger', async (_req: Request, res: Response) => {
+  const sent = await triggerRobot();
+  res.json({ ok: true, sent });
 });
 
 // --- Latest processed video metadata ---------------------------------------

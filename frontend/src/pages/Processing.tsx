@@ -1,72 +1,34 @@
-import { useEffect, useRef, useState } from 'react';
-import { WS_URL } from '../api';
-import type { StatusEvent } from '../types';
-
-const FALLBACK_STEPS = [
-  'Finalizing recording...',
-  'Applying slow-motion effect...',
-  'Optimizing video quality...',
-  'Preparing your masterpiece...',
-];
+import { useEffect } from 'react';
 
 /**
- * Processing screen — large loader + live status from the backend over
- * WebSocket. Navigation is intentionally locked (no back button + a
- * beforeunload guard) so the guest can't interrupt the FFmpeg render.
+ * Processing screen — large loader + live status. The actual processing state is
+ * owned by the App-level useProcessing hook (so it can run in the background
+ * while the guest types their name); this component just renders it. Navigation
+ * is intentionally locked (beforeunload guard) so the render can't be interrupted.
  */
 export default function Processing({
   name,
-  onDone,
+  message,
+  progress,
+  elapsed,
+  done,
+  error,
 }: {
   name: string;
-  onDone: (filename: string) => void;
+  message: string;
+  progress: number;
+  elapsed: number;
+  done: boolean;
+  error: string | null;
 }) {
-  const [message, setMessage] = useState(FALLBACK_STEPS[0]);
-  const [progress, setProgress] = useState(5);
-  const [error, setError] = useState<string | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
-
+  // Prevent accidental navigation/refresh while rendering.
   useEffect(() => {
-    // Prevent accidental navigation/refresh while rendering.
     const guard = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', guard);
-
-    const ws = new WebSocket(WS_URL);
-    wsRef.current = ws;
-
-    ws.onmessage = (evt) => {
-      let data: StatusEvent;
-      try {
-        data = JSON.parse(evt.data);
-      } catch {
-        return;
-      }
-
-      if (data.type === 'status') {
-        if (data.message) setMessage(data.message);
-        if (typeof data.progress === 'number') setProgress(data.progress);
-      } else if (data.type === 'done' && data.filename) {
-        setProgress(100);
-        setMessage('Your slow-motion memory is ready.');
-        // Brief beat so the bar visibly fills before transitioning.
-        window.setTimeout(() => onDone(data.filename as string), 600);
-      } else if (data.type === 'error') {
-        setError(data.message || 'Something went wrong while processing.');
-      }
-    };
-
-    ws.onerror = () => {
-      setError('Lost connection to the processing server.');
-    };
-
-    return () => {
-      window.removeEventListener('beforeunload', guard);
-      ws.close();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => window.removeEventListener('beforeunload', guard);
   }, []);
 
   if (error) {
@@ -110,7 +72,12 @@ export default function Processing({
         />
       </div>
 
-      <p className="mt-6 text-sm text-white/40">Hang tight, {name} — please don't close this window.</p>
+      {/* Elapsed processing time */}
+      <p className="mt-4 font-mono text-sm tabular-nums text-gold-light/80">
+        {done ? `Done in ${elapsed.toFixed(1)}s` : `${elapsed.toFixed(1)}s`}
+      </p>
+
+      <p className="mt-3 text-sm text-white/40">Hang tight, {name} — please don't close this window.</p>
     </div>
   );
 }

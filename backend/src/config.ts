@@ -82,8 +82,12 @@ export const config = {
   // for capture cards; leave blank for ordinary webcams.
   captureVcodec: process.env.CAPTURE_INPUT_VCODEC || '',
 
-  // Slow-motion behaviour.
-  slowDuration: Number(process.env.SLOW_DURATION ?? 2), // seconds slowed
+  // Slow-motion behaviour. The clip plays normal -> slow -> normal, with all
+  // times measured on the ORIGINAL recording (not the slowed output): the first
+  // `normalHead` seconds stay at normal speed, then a `slowDuration`-second
+  // window is slowed by `slowFactor`, then the rest plays at normal speed.
+  normalHead: Number(process.env.NORMAL_HEAD ?? 0.6), // normal seconds before the slow window
+  slowDuration: Number(process.env.SLOW_DURATION ?? 0.5), // length of the slowed window
   slowFactor: Number(process.env.SLOW_FACTOR ?? 2), // 2 = half speed
 
   // --- Video encoder --------------------------------------------------------
@@ -147,10 +151,38 @@ export const config = {
   rifeGpuId: process.env.RIFE_GPU_ID || '', // '' = auto-select; '-1' = CPU; '0','1' = specific GPU
   rifeThreads: process.env.RIFE_THREADS || '', // '' = rife default (1:2:2); e.g. '2:2:2'
 
+  // Many USB capture cards emit a static SMPTE color-bar "no signal" pattern for
+  // up to a few seconds after the device is (re)opened, while the HDMI input
+  // re-locks — and those bars get baked into the start of the recording. When
+  // true (default), processing auto-detects and skips that leading bar segment.
+  trimColorBars: bool(process.env.TRIM_COLOR_BARS, true),
+
   // Keep the raw capture after processing (useful for debugging). Off by default.
   keepRaw: bool(process.env.KEEP_RAW, false),
 
+  // --- Supabase (cloud upload + QR share page) ------------------------------
+  // When SUPABASE_URL + SUPABASE_KEY are set, every finished video is uploaded to
+  // the storage bucket and a small public "watch" page (video preview + download
+  // button) is generated; the booth's QR then points at that page so guests can
+  // grab their clip from any phone, on any network. Leave blank to keep things
+  // local (the QR falls back to the LAN download link).
+  //   - The bucket must be PUBLIC (so the public file URLs resolve).
+  //   - The key must be allowed to WRITE to it: use the service_role key, or the
+  //     anon key together with a Storage policy that allows anonymous inserts.
+  supabaseUrl: (process.env.SUPABASE_URL || '').replace(/\/$/, ''),
+  supabaseKey: process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY || '',
+  supabaseBucket: process.env.SUPABASE_BUCKET || 'SLOWMO-BOOTH',
+
   tmpDir,
+
+  // --- OSC (DOBOT robot trigger) --------------------------------------------
+  // When a guest taps Capture, the booth fires an OSC message over UDP to the
+  // DOBOT PC's OSC_C listener so the arm runs its sequence. Browsers can't send
+  // UDP, so the frontend hits POST /api/osc/trigger and the backend sends it.
+  oscEnabled: bool(process.env.OSC_ENABLED, true),
+  oscHost: process.env.OSC_HOST || '192.168.0.50', // DOBOT PC LAN IP (ipconfig on that PC)
+  oscPort: Number(process.env.OSC_PORT ?? 9012), // OSC_C "Listen Port"
+  oscAddress: process.env.OSC_ADDRESS || '/robot/sequence1/run',
 
   isWindows: platform === 'win32',
   verboseFfmpeg: bool(process.env.VERBOSE_FFMPEG, false),
