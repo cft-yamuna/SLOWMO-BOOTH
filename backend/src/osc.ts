@@ -68,17 +68,18 @@ export function sendOsc(host: string, port: number, address: string, args: OscAr
 }
 
 /**
- * Fire the booth's configured OSC trigger (host/port/address from config).
+ * Fire an OSC trigger at the configured robot host/port. `address` selects the
+ * sequence (defaults to OSC_ADDRESS; each style can map to its own).
  * Returns true on success, false on any failure — never throws, so callers can
  * fire-and-forget without risking the capture flow.
  */
-export async function triggerRobot(): Promise<boolean> {
+export async function triggerRobot(address: string = config.oscAddress): Promise<boolean> {
   if (!config.oscEnabled) {
     if (config.verboseFfmpeg) console.log('[osc] disabled (OSC_ENABLED=false) — skipping trigger.');
     return false;
   }
   try {
-    await sendOsc(config.oscHost, config.oscPort, config.oscAddress);
+    await sendOsc(config.oscHost, config.oscPort, address);
     return true;
   } catch (err) {
     console.warn('[osc] trigger failed (robot offline or unreachable?):', (err as Error).message);

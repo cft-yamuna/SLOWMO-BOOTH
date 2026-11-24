@@ -1,10 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
+import type { StyleInfo } from '../types';
 
 type Phase = 'idle' | 'starting' | 'recording' | 'stopping';
-
-/** Recording auto-stops after this many seconds. */
-const MAX_RECORD_SECONDS = 10;
 
 /**
  * Page 3 — live preview + Capture/End control.
@@ -17,7 +15,10 @@ const MAX_RECORD_SECONDS = 10;
  * Flow:
  *   - Show the backend preview so the guest can frame themselves.
  *   - On "Capture": close the preview stream (releasing the device), then ask
- *     the backend to start FFmpeg recording. Button becomes "End".
+ *     the backend to start FFmpeg recording for the chosen style. A 3-2-1
+ *     countdown runs on the recording clock (the backend fires the robot when it
+ *     hits zero), then the style's cues prompt the guest. Auto-stops at the
+ *     style's length; the button becomes "End" to stop early.
  *   - On "End": ask the backend to stop; the render then runs in the background
  *     while the guest types their name (onCaptured advances to the name screen).
  *
@@ -28,9 +29,13 @@ const MAX_RECORD_SECONDS = 10;
  * The browser does NOT record — FFmpeg does.
  */
 export default function Camera({
+  style,
   onCaptured,
+  onChangeStyle,
 }: {
+  style: StyleInfo;
   onCaptured: () => void;
+  onChangeStyle: () => void;
 }) {
   const [phase, setPhase] = useState<Phase>('idle');
   const [error, setError] = useState<string | null>(null);
@@ -44,6 +49,9 @@ export default function Camera({
   // Transient feedback for the manual robot-trigger button.
   const [robotMsg, setRobotMsg] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+  // Wall-clock ms at which the backend's capture started (the recording clock's
+  // zero). The countdown, cues and auto-stop are all measured from here.
+  const recStartRef = useRef(0);
   const phaseRef = useRef<Phase>('idle');
   const previewRetries = useRef(0);
   // Always points at the latest handleEnd so the auto-stop timer never calls a
@@ -51,6 +59,9 @@ export default function Camera({
   const endRef = useRef<() => void>(() => {});
 
   const recording = phase === 'recording' || phase === 'stopping';
+  const inCountdown = elapsed < style.countdown;
+  const countdownNum = Math.max(1, Math.ceil(style.countdown - elapsed));
+  const cue = [...style.cues].reverse().find((c) => elapsed >= c.at)?.text ?? 'Action!';
 
   // Keep a ref of the latest phase for use inside timeouts.
   useEffect(() => {
@@ -83,10 +94,9 @@ export default function Camera({
   // Recording elapsed timer.
   useEffect(() => {
     if (phase === 'recording') {
-      const startedAt = Date.now();
       timerRef.current = window.setInterval(() => {
-        setElapsed((Date.now() - startedAt) / 1000);
-      }, 100);
+        setElapsed((Date.now() - recStartRef.current) / 1000);
+      }, 50);
     } else if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -96,13 +106,14 @@ export default function Camera({
     };
   }, [phase]);
 
-  // Auto-stop the recording after MAX_RECORD_SECONDS. Cleared if the guest ends
+  // Auto-stop once the style's take is complete. Cleared if the guest ends
   // early or the phase changes.
   useEffect(() => {
     if (phase !== 'recording') return;
-    const id = window.setTimeout(() => endRef.current(), MAX_RECORD_SECONDS * 1000);
+    const remaining = style.recordSeconds * 1000 - (Date.now() - recStartRef.current);
+    const id = window.setTimeout(() => endRef.current(), Math.max(0, remaining));
     return () => window.clearTimeout(id);
-  }, [phase]);
+  }, [phase, style.recordSeconds]);
 
   async function handleCapture() {
     if (phase !== 'idle') return; // disable repeated clicks
@@ -120,8 +131,9 @@ export default function Camera({
       // The DOBOT robot is fired by the BACKEND the moment recording starts (see
       // /api/record/start) — keeping it server-side avoids a second client round-
       // trip, so it stays snappy on remote tablets over WiFi.
-      await api.startRecording('');
-      setElapsed(0);
+      const { elapsedMs } = await api.startRecording('', style.id);
+      recStartRef.current = Date.now() - elapsedMs;
+      setElapsed(elapsedMs / 1000);
       setPhase('recording');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not start recording.');
@@ -156,7 +168,7 @@ export default function Camera({
   // feedback so the operator knows whether the packet reached the robot.
   async function handleRobotTest() {
     setRobotMsg('Sending…');
-    const sent = await api.triggerOsc();
+    const sent = await api.triggerOsc(style.id);
     setRobotMsg(sent ? 'Robot triggered ✓' : 'No response from robot');
     window.setTimeout(() => setRobotMsg(null), 2500);
   }
@@ -196,25 +208,50 @@ export default function Camera({
           </div>
         )}
 
-        {/* Recording backdrop (device is busy recording, so no preview) */}
+        {/* Recording backdrop (device is busy recording, so no preview):
+            3-2-1 countdown, then the style's cue for this moment of the take. */}
         {recording && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#1a0b0b] to-black">
-            <div className="relative flex items-center justify-center">
-              <span className="absolute inline-flex h-24 w-24 animate-pulse-ring rounded-full bg-red-500/40" />
-              <span className="relative inline-flex h-5 w-5 rounded-full bg-red-500 shadow-[0_0_30px_8px_rgba(239,68,68,0.7)]" />
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#1a0b0b] to-black px-8 text-center">
+            {inCountdown ? (
+              <>
+                <span
+                  key={countdownNum}
+                  className="heading-serif animate-fade-up text-[9rem] leading-none text-gold-light"
+                >
+                  {countdownNum}
+                </span>
+                <p className="mt-6 text-lg tracking-wide text-white/70">Get ready…</p>
+              </>
+            ) : (
+              <>
+                <div className="relative flex items-center justify-center">
+                  <span className="absolute inline-flex h-24 w-24 animate-pulse-ring rounded-full bg-red-500/40" />
+                  <span className="relative inline-flex h-5 w-5 rounded-full bg-red-500 shadow-[0_0_30px_8px_rgba(239,68,68,0.7)]" />
+                </div>
+                <p key={cue} className="heading-serif animate-fade-up mt-12 text-4xl leading-snug text-white">
+                  {cue}
+                </p>
+              </>
+            )}
+            <div className="absolute inset-x-10 bottom-36 h-1 overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-gold"
+                style={{ width: `${Math.min(100, (elapsed / style.recordSeconds) * 100)}%` }}
+              />
             </div>
-            <p className="mt-10 text-lg font-medium tracking-wide text-white/80">
-              Recording in progress…
-            </p>
-            <p className="mt-2 text-sm text-white/40">Stops automatically at {MAX_RECORD_SECONDS}s</p>
           </div>
         )}
 
         {/* Name overlay (top) */}
         <div className="absolute left-0 right-0 top-0 flex items-center justify-between p-5">
-          <span className="rounded-full bg-black/40 px-4 py-1.5 text-sm font-medium backdrop-blur-md">
-            🎬 Strike a pose
-          </span>
+          <button
+            onClick={onChangeStyle}
+            disabled={phase !== 'idle'}
+            className="rounded-full bg-black/40 px-4 py-1.5 text-sm font-medium backdrop-blur-md transition-colors enabled:hover:bg-black/60 disabled:cursor-default"
+          >
+            🎬 {style.name}
+            {phase === 'idle' && <span className="ml-2 text-white/50">Change</span>}
+          </button>
           {recording && (
             <span className="flex items-center gap-2 rounded-full bg-red-600/90 px-4 py-1.5 text-sm font-semibold">
               <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />

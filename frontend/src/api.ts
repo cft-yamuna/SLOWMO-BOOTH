@@ -4,6 +4,8 @@
  * BACKEND defaults to the page host on port 4000 so the booth works when opened
  * from another device on the LAN, but can be overridden with VITE_BACKEND_URL.
  */
+import type { StyleId, StyleInfo } from './types';
+
 const envUrl = import.meta.env.VITE_BACKEND_URL as string | undefined;
 
 export const BACKEND =
@@ -51,17 +53,27 @@ export interface LatestInfo {
 }
 
 export const api = {
-  startRecording(name: string) {
-    return postJson('/api/record/start', { name });
+  /** Starts capture; the backend fires the robot after the style's countdown.
+   *  `elapsedMs` = how long capture had been running when it replied, so the
+   *  UI can sync its countdown/cues to the recording clock. */
+  async startRecording(name: string, style: StyleId): Promise<{ elapsedMs: number }> {
+    const res = await postJson('/api/record/start', { name, style });
+    return { elapsedMs: Number(res.elapsedMs) || 0 };
+  },
+  async fetchStyles(): Promise<StyleInfo[]> {
+    const res = await fetch(`${BACKEND}/api/styles`);
+    if (!res.ok) throw new Error(`styles failed (${res.status})`);
+    const data = await res.json();
+    return data.styles as StyleInfo[];
   },
   stopRecording() {
     return postJson('/api/record/stop');
   },
   /** Fire the DOBOT robot's OSC sequence. Best-effort — never throws so it can't
    *  disrupt the capture flow; resolves to false if the robot is unreachable. */
-  async triggerOsc(): Promise<boolean> {
+  async triggerOsc(style?: StyleId): Promise<boolean> {
     try {
-      const res = await postJson('/api/osc/trigger');
+      const res = await postJson('/api/osc/trigger', style ? { style } : undefined);
       return res?.sent === true;
     } catch {
       return false;

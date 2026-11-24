@@ -157,6 +157,16 @@ export const config = {
   // true (default), processing auto-detects and skips that leading bar segment.
   trimColorBars: bool(process.env.TRIM_COLOR_BARS, true),
 
+  // --- Motion styles (see styles.ts) ---------------------------------------
+  // Seconds added to every style timestamp to line the robot's move up with the
+  // footage. The recording's t=0 lands a little after "record start" (device
+  // open latency), so if the slow-mo kicks in too EARLY relative to the move,
+  // raise this (e.g. 0.3); too LATE, lower it (negative is fine).
+  timelineOffset: Number(process.env.TIMELINE_OFFSET ?? 0),
+  // Optional PNG (with transparency) overlaid on hold frames of styles that ask
+  // for branding (Bullet Time's end frame). Blank = no logo.
+  brandLogo: process.env.BRAND_LOGO || '',
+
   // Keep the raw capture after processing (useful for debugging). Off by default.
   keepRaw: bool(process.env.KEEP_RAW, false),
 

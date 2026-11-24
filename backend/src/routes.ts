@@ -8,6 +8,7 @@
  *   GET  /api/download/:name   download the final MP4
  *   GET  /api/devices          (Windows) list dshow capture devices
  *   GET  /api/health           health + current config snapshot
+ *   GET  /api/styles           the motion styles (timeline cues, record length)
  */
 import { Router, type Request, type Response } from 'express';
 import fs from 'node:fs';
@@ -25,6 +26,7 @@ import {
   PREVIEW_BOUNDARY,
 } from './ffmpeg.js';
 import { triggerRobot } from './osc.js';
+import { isStyleId, oscAddressFor, publicStyles } from './styles.js';
 
 export const router = Router();
 
@@ -48,6 +50,11 @@ router.get('/health', (_req, res) => {
   });
 });
 
+// --- Motion styles ------------------------------------------------------------
+router.get('/styles', (_req, res) => {
+  res.json({ ok: true, styles: publicStyles() });
+});
+
 // --- Live MJPEG preview (FFmpeg owns the device, not the browser) ----------
 router.get('/preview', (req, res) => {
   res.writeHead(200, {
@@ -63,13 +70,16 @@ router.get('/preview', (req, res) => {
 router.post('/record/start', async (req: Request, res: Response) => {
   try {
     const name = String(req.body?.name ?? '').trim();
-    await startRecording(name);
-    // Recording is now live — fire the DOBOT robot from here so the trigger
-    // doesn't need a second client round-trip (snappier on remote tablets over
-    // WiFi). Fire-and-forget + best-effort: never delays the response or blocks
-    // recording, and a robot offline is silently ignored.
-    void triggerRobot();
-    res.json({ ok: true, status: 'recording' });
+    const rawStyle = req.body?.style;
+    if (rawStyle !== undefined && !isStyleId(rawStyle)) {
+      res.status(400).json({ ok: false, error: `Unknown style "${String(rawStyle)}".` });
+      return;
+    }
+    const style = rawStyle ?? null;
+    // The robot is fired server-side by startRecording (at the end of the
+    // style's countdown), so there's no second client round-trip to delay it.
+    const { elapsedMs } = await startRecording(name, style);
+    res.json({ ok: true, status: 'recording', elapsedMs });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to start recording.';
     res.status(500).json({ ok: false, error: message });
@@ -79,11 +89,11 @@ router.post('/record/start', async (req: Request, res: Response) => {
 // --- Stop recording + process (async) --------------------------------------
 router.post('/record/stop', async (_req: Request, res: Response) => {
   try {
-    const { rawPath, name } = await stopRecording();
+    const { rawPath, name, style } = await stopRecording();
     // Respond immediately; progress + completion arrive over WebSocket.
     res.json({ ok: true, status: 'processing' });
     // Fire-and-forget; processPipeline reports its own errors over the bus.
-    void processPipeline(rawPath, name);
+    void processPipeline(rawPath, name, style);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to stop recording.';
     res.status(500).json({ ok: false, error: message });
@@ -93,8 +103,9 @@ router.post('/record/stop', async (_req: Request, res: Response) => {
 // --- OSC trigger (fire the DOBOT robot sequence over UDP) ------------------
 // Best-effort: always responds 200 with whether the packet was sent, so a robot
 // being offline never surfaces as an error in the capture flow.
-router.post('/osc/trigger', async (_req: Request, res: Response) => {
-  const sent = await triggerRobot();
+router.post('/osc/trigger', async (req: Request, res: Response) => {
+  const style = req.body?.style;
+  const sent = await triggerRobot(isStyleId(style) ? oscAddressFor(style) : undefined);
   res.json({ ok: true, sent });
 });
 

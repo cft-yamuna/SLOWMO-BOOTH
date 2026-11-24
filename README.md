@@ -23,7 +23,11 @@ DSLR (Canon EOS M50 Mark II)
 
 ## ✨ Features
 
-- Elegant, event-ready fullscreen UI (Welcome → Name → Camera → Processing → Output).
+- Elegant, event-ready fullscreen UI (Welcome → Style → Camera → Name → Processing → Output).
+- **Four motion styles**, each matched to a robot sequence: **Slow-Mo Spin**,
+  **Bullet Time**, **Freeze Frame** and **Speed Ramp**. Each has a 3-2-1 countdown,
+  on-screen cues for the guest, and its own speed curve (smooth ramps, AI slow-mo,
+  freeze-hold with a light burst). See *Motion styles* below.
 - FFmpeg recording from a **configurable** capture device (webcam in dev, HDMI
   capture card in prod) — change one env var, nothing else.
 - **Partial** slow motion: only the middle ~2s is slowed to 2×; the rest stays
@@ -215,7 +219,8 @@ the LAN URL so guests can grab their video on their phone.
 
 | Method | Endpoint                      | Description                                  |
 | ------ | ----------------------------- | -------------------------------------------- |
-| POST   | `/api/record/start`           | Start FFmpeg recording (`{ name }`)          |
+| GET    | `/api/styles`                 | Motion styles (name, countdown, cues, length) |
+| POST   | `/api/record/start`           | Start recording (`{ name, style }`)          |
 | POST   | `/api/record/stop`            | Stop recording, begin processing (async)     |
 | GET    | `/api/video/latest`           | Metadata for the latest processed video      |
 | GET    | `/api/video/file/:filename`   | Stream the video for playback (HTTP range)   |
@@ -227,6 +232,34 @@ the LAN URL so guests can grab their video on their phone.
 WebSocket messages: `{ type: 'status'|'done'|'error', message, progress?, filename? }`.
 
 ---
+
+## 🎬 Motion styles
+
+The guest picks a style, taps **Capture**, and the booth runs a 3-2-1 countdown
+*while already recording*. That way the capture card's "no signal" warm-up frames
+fall inside the countdown and get cut. At zero the backend fires that style's robot
+sequence over OSC, and the screen shows cues ("Spin!", "Hold your pose"). The take
+stops automatically at the style's length. All times below are on the recording
+clock (0 = Capture tapped, action starts at 3s):
+
+| Style            | Speed curve (playback speed)                                       | Ends with            | Output |
+| ---------------- | ------------------------------------------------------------------ | -------------------- | ------ |
+| **Slow-Mo Spin** | 3–4s 1× → ease to 0.4× → 4.3–6.7s 0.4× → ease back → 7–8s 1×       | guest's final pose   | ~8.9s  |
+| **Bullet Time**  | 3–3.6s 1× → ramp → 4–6.5s 0.3× (frozen orbit)                      | 1.5s hero-frame hold + flash (+ logo) | ~11s |
+| **Freeze Frame** | 3–4s push 1×→2× → 4–4.4s ease 2×→1× → 4.4–5.5s 1×                  | 2s freeze + light burst | ~4s |
+| **Speed Ramp**   | 3–4s 1×→2.5× → 4–5s ramp to 0.25× → 5–7s 0.25× → ease → 7.3–8s 1× | hero close-up        | ~11s   |
+
+How it renders (`backend/src/timeline.ts`): the speed curve is turned into an
+exact list of output frames. Frames at real time or faster come straight from the
+capture. Everything slower than real time comes from a single RIFE pass over the
+slow span, interpolated densely enough for its slowest speed, so ramps are smooth
+rather than stepped. Holds re-use the final frame with a flash, a punchier grade
+and a vignette. Renders take about 3–15s on an RTX 3050.
+
+Tune the timelines in `backend/src/styles.ts`. Line the effect up with the robot
+using `TIMELINE_OFFSET`, and give each style its own robot sequence with
+`OSC_ADDRESS_<STYLE>` (see `.env.example`). Requests to `/api/record/start` without
+a `style` still use the classic `NORMAL_HEAD`/`SLOW_DURATION`/`SLOW_FACTOR` slow-mo.
 
 ## 🎞️ How the slow-motion works (FFmpeg)
 

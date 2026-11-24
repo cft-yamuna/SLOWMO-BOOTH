@@ -15,6 +15,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from './config.js';
 import { bus } from './bus.js';
 import { publishToSupabase, supabaseEnabled } from './supabase.js';
+import { triggerRobot } from './osc.js';
+import { STYLES, oscAddressFor, type StyleId } from './styles.js';
+import { renderStyle } from './timeline.js';
 
 // ---------------------------------------------------------------------------
 // Paths & small helpers
@@ -44,7 +47,7 @@ export function sanitizeName(name: string): string {
 }
 
 /** Timestamp suitable for filenames: 20260615-130501. */
-function stamp(): string {
+export function stamp(): string {
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, '0');
   return (
@@ -61,7 +64,7 @@ const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
  *  - h264/hevc_nvenc -> quality via CQ + nvenc preset (NVIDIA GPU): far faster,
  *    and offloads the CPU so the optical-flow pass runs unimpeded.
  */
-function videoEncodeArgs(role: 'record' | 'output'): string[] {
+export function videoEncodeArgs(role: 'record' | 'output'): string[] {
   const codec = role === 'record' ? config.recordVcodec : config.outputVcodec;
 
   if (/nvenc/.test(codec)) {
@@ -105,6 +108,10 @@ interface RecordingState {
   // True between the user pressing End and ffmpeg closing, so the crash handler
   // can tell a graceful stop apart from an unexpected death.
   stopping: boolean;
+  /** Motion style for this take; null = classic env-configured slow-mo. */
+  style: StyleId | null;
+  /** Pending robot trigger (fires at the end of the style's countdown). */
+  robotTimer: NodeJS.Timeout | null;
 }
 
 const state: RecordingState = {
@@ -114,6 +121,8 @@ const state: RecordingState = {
   name: '',
   startedAt: null,
   stopping: false,
+  style: null,
+  robotTimer: null,
 };
 
 export function isRecording() {
@@ -260,7 +269,16 @@ function describeDeviceError(stderr: string): string {
 // START recording
 // ---------------------------------------------------------------------------
 
-export async function startRecording(name: string): Promise<{ rawPath: string }> {
+/**
+ * Start capture. With a style, the robot fires at the end of the style's
+ * countdown (measured from capture start); without one it fires immediately.
+ * Returns `elapsedMs` — how long capture has already been running — so the UI
+ * can sync its countdown and cues to the recording clock.
+ */
+export async function startRecording(
+  name: string,
+  style: StyleId | null = null,
+): Promise<{ rawPath: string; elapsedMs: number }> {
   // Self-heal a stuck state: if we still think we're recording but the ffmpeg
   // process is already gone (crashed, or killed by a dev-server restart), clear
   // it so a fresh Capture works instead of being blocked forever.
@@ -290,7 +308,15 @@ export async function startRecording(name: string): Promise<{ rawPath: string }>
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
       await attemptStart(rawPath, name);
-      return { rawPath };
+      state.style = style;
+      const startedAt = state.startedAt ?? Date.now();
+      const robotDelay = style ? Math.max(0, STYLES[style].countdown * 1000 - (Date.now() - startedAt)) : 0;
+      const address = style ? oscAddressFor(style) : config.oscAddress;
+      state.robotTimer = setTimeout(() => {
+        state.robotTimer = null;
+        void triggerRobot(address);
+      }, robotDelay);
+      return { rawPath, elapsedMs: Date.now() - startedAt };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
       // Only retry when the device is busy — other errors won't fix themselves.
@@ -376,6 +402,10 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
 }
 
 function resetRecording() {
+  // A take that ends before its countdown finishes never fires the robot.
+  if (state.robotTimer) clearTimeout(state.robotTimer);
+  state.robotTimer = null;
+  state.style = null;
   state.active = false;
   state.proc = null;
   state.rawPath = null;
@@ -388,13 +418,14 @@ function resetRecording() {
 // STOP recording (gracefully) and return what we captured.
 // ---------------------------------------------------------------------------
 
-export async function stopRecording(): Promise<{ rawPath: string; name: string }> {
+export async function stopRecording(): Promise<{ rawPath: string; name: string; style: StyleId | null }> {
   if (!state.active || !state.proc || !state.rawPath) {
     throw new Error('No active recording to stop.');
   }
   const proc = state.proc;
   const rawPath = state.rawPath;
   const name = state.name;
+  const style = state.style;
   // Mark a graceful stop so the crash handler doesn't fire a spurious error.
   state.stopping = true;
 
@@ -430,7 +461,7 @@ export async function stopRecording(): Promise<{ rawPath: string; name: string }
   });
 
   resetRecording();
-  return { rawPath, name };
+  return { rawPath, name, style };
 }
 
 // ---------------------------------------------------------------------------
@@ -712,7 +743,7 @@ function runProcessing(
 // ---------------------------------------------------------------------------
 
 /** True when the bundled (or configured) RIFE binary + model are present. */
-function rifeAvailable(): boolean {
+export function rifeAvailable(): boolean {
   try {
     return fs.existsSync(config.rifeBin) && fs.existsSync(config.rifeModel);
   } catch {
@@ -723,7 +754,7 @@ function rifeAvailable(): boolean {
 /** Plain (label-free) prep filter: rotate a portrait-mounted camera, then fit
  *  to portrait 1080x1920 (or keep native). Shared by the RIFE segments so the
  *  interpolated middle and the source head/tail line up pixel-for-pixel. */
-function prepVf(): string {
+export function prepVf(): string {
   const { outputWidth: W, outputHeight: H, outputPortrait } = config;
   const rot = rotateFilter();
   const rotStep = rot ? `${rot},` : '';
@@ -735,7 +766,7 @@ function prepVf(): string {
 /** The true average framerate of a clip (frames ÷ duration from the container).
  *  Falls back to 30 if it can't be read. Informational — the RIFE math does not
  *  depend on it, which is exactly what makes the pipeline fps-agnostic. */
-function probeFps(file: string): Promise<number> {
+export function probeFps(file: string): Promise<number> {
   return new Promise((resolve) => {
     const proc = spawn(config.ffprobePath, [
       '-v', 'error',
@@ -757,7 +788,7 @@ function probeFps(file: string): Promise<number> {
 }
 
 /** Run FFmpeg with a fixed arg list, rejecting with a trimmed stderr on failure. */
-function runFfmpegSimple(args: string[]): Promise<void> {
+export function runFfmpegSimple(args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     if (config.verboseFfmpeg) console.log('[ffmpeg]', config.ffmpegPath, args.join(' '));
     const proc = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -779,7 +810,7 @@ function runFfmpegSimple(args: string[]): Promise<void> {
 /** Interpolate the frames in `inDir` to exactly `targetFrames` PNGs in `outDir`
  *  using rife-ncnn-vulkan on the GPU. Reports coarse progress over the bus by
  *  polling the output directory. */
-function runRife(inDir: string, outDir: string, targetFrames: number): Promise<void> {
+export function runRife(inDir: string, outDir: string, targetFrames: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const args = [
       '-i', inDir,
@@ -988,7 +1019,7 @@ async function uploadToCloud(outPath: string, name: string, outName: string): Pr
   }
 }
 
-export async function processPipeline(rawPath: string, name: string): Promise<void> {
+export async function processPipeline(rawPath: string, name: string, style: StyleId | null = null): Promise<void> {
   const safe = sanitizeName(name) || 'guest';
   const outName = `${safe}_${stamp()}.mp4`;
   const outPath = path.join(videosDir(), outName);
@@ -1014,9 +1045,13 @@ export async function processPipeline(rawPath: string, name: string): Promise<vo
 
     bus.status({ type: 'status', message: 'Applying slow-motion effect...', progress: 15 });
 
-    // Prefer the AI (RIFE) path when selected and available; otherwise use the
-    // FFmpeg minterpolate/stretch path. RIFE missing -> fall back gracefully.
-    if (config.slowmoStyle === 'rife' && rifeAvailable()) {
+    // Motion styles have their own speed curve; otherwise the classic
+    // env-configured normal -> slow -> normal. Classic prefers the AI (RIFE)
+    // path when selected and available, else FFmpeg minterpolate/stretch.
+    if (style) {
+      console.log(`[process] style "${STYLES[style].name}"`);
+      await renderStyle(rawPath, outPath, STYLES[style], effDuration, leadIn);
+    } else if (config.slowmoStyle === 'rife' && rifeAvailable()) {
       const fps = await probeFps(rawPath);
       console.log(`[process] RIFE slow-mo — source ~${fps.toFixed(1)}fps, target output ${config.outputFps}fps`);
       await processWithRife(rawPath, outPath, effDuration, leadIn);
