@@ -118,3 +118,66 @@ export async function publishToSupabase(
     return null;
   }
 }
+
+/**
+ * Insert one guest's details into the Supabase `guests` table (configurable via
+ * SUPABASE_GUESTS_TABLE), so the event's sign-ups can be exported from the
+ * Supabase dashboard afterwards.
+ *
+ * Uses the PostgREST endpoint directly — same key as Storage. Best-effort by
+ * design: a missing table, a row-level-security policy that blocks the insert,
+ * or no internet all just log a warning. A guest's video must never be held up
+ * by a failed database write.
+ *
+ * Expected table (see the README for the full SQL):
+ *   create table public.guests (
+ *     id bigint generated always as identity primary key,
+ *     name text, email text, style text, filename text,
+ *     share_url text, created_at timestamptz default now()
+ *   );
+ *
+ * Returns true only when the row was accepted.
+ */
+export async function recordGuest(row: {
+  name: string;
+  email: string;
+  style: string | null;
+  filename: string;
+  shareUrl: string | null;
+  createdAt: number;
+}): Promise<boolean> {
+  if (!supabaseEnabled()) return false;
+  const table = encodeURIComponent(config.supabaseGuestsTable);
+  try {
+    const res = await fetch(`${config.supabaseUrl}/rest/v1/${table}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.supabaseKey}`,
+        apikey: config.supabaseKey,
+        'Content-Type': 'application/json',
+        Prefer: 'return=minimal',
+      },
+      body: JSON.stringify({
+        name: row.name || null,
+        email: row.email || null,
+        style: row.style,
+        filename: row.filename,
+        share_url: row.shareUrl,
+        created_at: new Date(row.createdAt).toISOString(),
+      }),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      console.warn(
+        `[supabase] guest insert ${res.status} into "${config.supabaseGuestsTable}": ${detail.slice(0, 300)}`,
+      );
+      return false;
+    }
+    console.log(`[supabase] logged guest "${row.name}" <${row.email}> for ${row.filename}`);
+    return true;
+  } catch (err) {
+    const e = err as Error & { cause?: unknown };
+    console.warn('[supabase] guest insert failed:', e?.message ?? err, e?.cause ?? '');
+    return false;
+  }
+}

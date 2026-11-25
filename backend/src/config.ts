@@ -170,6 +170,22 @@ export const config = {
   // Keep the raw capture after processing (useful for debugging). Off by default.
   keepRaw: bool(process.env.KEEP_RAW, false),
 
+  // --- Three-screen booth flow ---------------------------------------------
+  // The booth runs across three synchronized screens (entry tablet, camera
+  // laptop, output tablet) driven by one server-owned session; see session.ts.
+  //
+  // Milliseconds between the entry tablet's Start tap and FFmpeg opening the
+  // capture device. The gap lets the camera screen close its MJPEG preview so
+  // the exclusive device is free. Raise it if recording occasionally fails to
+  // start with a "device busy" error.
+  armDelayMs: Number(process.env.ARM_DELAY_MS ?? 400),
+  // How long the finished video stays on the output screen (and the entry
+  // tablet stays locked) before the booth returns to idle and the output screen
+  // goes back to the auto-scrolling gallery.
+  outputDwellSeconds: Number(process.env.OUTPUT_DWELL_SECONDS ?? 60),
+  // Most recent videos kept in the gallery index (tmp/gallery.json).
+  galleryLimit: Number(process.env.GALLERY_LIMIT ?? 200),
+
   // --- Supabase (cloud upload + QR share page) ------------------------------
   // When SUPABASE_URL + SUPABASE_KEY are set, every finished video is uploaded to
   // the storage bucket and a small public "watch" page (video preview + download
@@ -182,6 +198,10 @@ export const config = {
   supabaseUrl: (process.env.SUPABASE_URL || '').replace(/\/$/, ''),
   supabaseKey: process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY || '',
   supabaseBucket: process.env.SUPABASE_BUCKET || 'SLOWMO-BOOTH',
+  // Optional Supabase table that each guest's details are inserted into (name,
+  // email, style, filename, share_url). Best-effort: a missing table or a failed
+  // insert is logged and never interrupts the booth. See the README for the SQL.
+  supabaseGuestsTable: process.env.SUPABASE_GUESTS_TABLE || 'guests',
 
   tmpDir,
 

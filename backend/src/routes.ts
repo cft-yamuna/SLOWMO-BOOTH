@@ -1,8 +1,13 @@
 /**
  * REST API routes.
  *
- *   POST /api/record/start     start FFmpeg capture
- *   POST /api/record/stop      stop capture and kick off processing
+ *   GET  /api/session          current booth session snapshot (all 3 screens)
+ *   POST /api/session/start    entry tablet: name + email + style -> run a take
+ *   POST /api/session/reset    return the booth to idle (cancels a stuck take)
+ *   GET  /api/videos           gallery of past takes (output screen scroller)
+ *   GET  /api/thumb/:name      JPEG poster frame for a gallery item
+ *   POST /api/record/start     (legacy) start a take without an email
+ *   POST /api/record/stop      (legacy) stop the current take early
  *   GET  /api/video/latest     metadata for the most recent processed video
  *   GET  /api/video/file/:name stream a video for in-browser playback (range)
  *   GET  /api/download/:name   download the final MP4
@@ -15,9 +20,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
 import {
-  startRecording,
-  stopRecording,
-  processPipeline,
   getLatest,
   isRecording,
   listDshowDevices,
@@ -27,6 +29,8 @@ import {
 } from './ffmpeg.js';
 import { triggerRobot } from './osc.js';
 import { isStyleId, oscAddressFor, publicStyles } from './styles.js';
+import { endTakeEarly, getSession, resetSession, startSession } from './session.js';
+import { ensureThumb, listPublic } from './gallery.js';
 
 export const router = Router();
 
@@ -43,6 +47,7 @@ router.get('/health', (_req, res) => {
   res.json({
     ok: true,
     recording: isRecording(),
+    phase: getSession().phase,
     capture: {
       inputFormat: config.captureInputFormat,
       device: config.captureDevice,
@@ -66,34 +71,107 @@ router.get('/preview', (req, res) => {
   void startPreview(req, res);
 });
 
-// --- Start recording -------------------------------------------------------
+// --- Booth session (the three screens all follow this) ---------------------
+// A take is owned by the backend end to end: the entry tablet's Start tap is the
+// only input, and every screen renders from the broadcast snapshot.
+
+/** Good-enough email check for a kiosk: catches typos, rejects nothing valid. */
+function looksLikeEmail(value: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(value) && value.length <= 254;
+}
+
+router.get('/session', (_req, res) => {
+  res.json({ ok: true, session: getSession() });
+});
+
+// --- Entry tablet: collect the guest and run the whole take ----------------
+router.post('/session/start', async (req: Request, res: Response) => {
+  const name = String(req.body?.name ?? '').trim().slice(0, 60);
+  const email = String(req.body?.email ?? '').trim().slice(0, 254);
+  const rawStyle = req.body?.style;
+
+  if (!name) {
+    res.status(400).json({ ok: false, error: 'Please enter your name.' });
+    return;
+  }
+  if (!looksLikeEmail(email)) {
+    res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+    return;
+  }
+  if (rawStyle !== undefined && rawStyle !== null && !isStyleId(rawStyle)) {
+    res.status(400).json({ ok: false, error: `Unknown style "${String(rawStyle)}".` });
+    return;
+  }
+
+  try {
+    const session = await startSession({ name, email, style: rawStyle ?? null });
+    res.json({ ok: true, session });
+  } catch (err) {
+    // 409 when another guest is mid-take, so the tablet can say "please wait"
+    // rather than showing a scary failure.
+    const busy = (err as { code?: string })?.code === 'BUSY';
+    const message = err instanceof Error ? err.message : 'Failed to start the booth.';
+    res.status(busy ? 409 : 500).json({ ok: false, error: message, session: getSession() });
+  }
+});
+
+// --- Back to idle / unstick the booth --------------------------------------
+router.post('/session/reset', async (_req: Request, res: Response) => {
+  const session = await resetSession();
+  res.json({ ok: true, session });
+});
+
+// --- Gallery for the output screen's auto-scrolling strip -------------------
+router.get('/videos', (req, res) => {
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
+  const exclude = typeof req.query.exclude === 'string' ? req.query.exclude : null;
+  res.json({ ok: true, videos: listPublic(limit, exclude) });
+});
+
+// --- Poster frame for a gallery item (generated on first request) -----------
+router.get('/thumb/:filename', async (req, res) => {
+  const filename = req.params.filename;
+  // Reuse the same traversal guard: the thumb is derived from the video name.
+  if (!safeVideoPath(filename)) {
+    res.status(400).json({ ok: false, error: 'Bad filename.' });
+    return;
+  }
+  const thumbPath = await ensureThumb(filename);
+  if (!thumbPath) {
+    res.status(404).json({ ok: false, error: 'No thumbnail available.' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(thumbPath, (err) => {
+    if (err && !res.headersSent) res.status(404).end();
+  });
+});
+
+// --- Legacy record endpoints (kept for scripts and manual testing) ---------
+// They now delegate to the session so there is exactly one code path driving
+// the camera — two owners would double-process a clip.
 router.post('/record/start', async (req: Request, res: Response) => {
   try {
     const name = String(req.body?.name ?? '').trim();
     const rawStyle = req.body?.style;
-    if (rawStyle !== undefined && !isStyleId(rawStyle)) {
+    if (rawStyle !== undefined && rawStyle !== null && !isStyleId(rawStyle)) {
       res.status(400).json({ ok: false, error: `Unknown style "${String(rawStyle)}".` });
       return;
     }
-    const style = rawStyle ?? null;
-    // The robot is fired server-side by startRecording (at the end of the
-    // style's countdown), so there's no second client round-trip to delay it.
-    const { elapsedMs } = await startRecording(name, style);
-    res.json({ ok: true, status: 'recording', elapsedMs });
+    const session = await startSession({ name, email: '', style: rawStyle ?? null });
+    const elapsedMs = session.startedAt ? Date.now() - session.startedAt : 0;
+    res.json({ ok: true, status: 'recording', elapsedMs, session });
   } catch (err) {
+    const busy = (err as { code?: string })?.code === 'BUSY';
     const message = err instanceof Error ? err.message : 'Failed to start recording.';
-    res.status(500).json({ ok: false, error: message });
+    res.status(busy ? 409 : 500).json({ ok: false, error: message });
   }
 });
 
-// --- Stop recording + process (async) --------------------------------------
 router.post('/record/stop', async (_req: Request, res: Response) => {
   try {
-    const { rawPath, name, style } = await stopRecording();
-    // Respond immediately; progress + completion arrive over WebSocket.
-    res.json({ ok: true, status: 'processing' });
-    // Fire-and-forget; processPipeline reports its own errors over the bus.
-    void processPipeline(rawPath, name, style);
+    await endTakeEarly();
+    res.json({ ok: true, status: 'processing', session: getSession() });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to stop recording.';
     res.status(500).json({ ok: false, error: message });

@@ -11,6 +11,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { config } from './config.js';
 import { router } from './routes.js';
 import { bus, type StatusEvent } from './bus.js';
+import { getSession } from './session.js';
 
 const app = express();
 app.use(cors());
@@ -24,27 +25,35 @@ app.get('/', (_req, res) => {
 
 const server = http.createServer(app);
 
-// --- WebSocket: broadcast processing status to every connected client ------
+// --- WebSocket: keep all three booth screens in sync ----------------------
+// Every screen (entry tablet / camera laptop / output tablet) renders purely
+// from the session snapshots broadcast here, so they never drift apart. A screen
+// that connects or reloads mid-take gets the current snapshot immediately.
 const wss = new WebSocketServer({ server, path: '/ws' });
 
 wss.on('connection', (socket) => {
   socket.send(JSON.stringify({ type: 'hello', message: 'connected' }));
+  socket.send(JSON.stringify({ type: 'session', session: getSession() }));
 });
 
-function broadcast(event: StatusEvent) {
-  const payload = JSON.stringify(event);
+function broadcast(payload: unknown) {
+  const json = JSON.stringify(payload);
   for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) client.send(payload);
+    if (client.readyState === WebSocket.OPEN) client.send(json);
   }
 }
-bus.on('status', broadcast);
+// Raw pipeline progress (kept for debugging and any older client).
+bus.on('status', (event: StatusEvent) => broadcast(event));
+// The snapshot the three screens actually drive themselves from.
+bus.on('session', (session: unknown) => broadcast({ type: 'session', session }));
 
 server.listen(config.port, () => {
   console.log(`\n  🎬  SlowMo Booth backend`);
   console.log(`  →  HTTP/API : http://localhost:${config.port}/api`);
   console.log(`  →  WebSocket: ws://localhost:${config.port}/ws`);
   console.log(`  →  Capture  : ${config.captureInputFormat} / "${config.captureDevice}"`);
-  console.log(`  →  Output   : ${config.outputWidth}x${config.outputHeight}, ${config.slowFactor}x slow-mo (${config.slowDuration}s window, ${config.normalHead}s in)\n`);
+  console.log(`  →  Output   : ${config.outputWidth}x${config.outputHeight}, ${config.slowFactor}x slow-mo (${config.slowDuration}s window, ${config.normalHead}s in)`);
+  console.log(`  →  Screens  : entry / camera / output — open the frontend and pick a role\n`);
 });
 
 // Don't let an unexpected async error take the whole booth down mid-event.

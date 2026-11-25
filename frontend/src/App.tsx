@@ -1,93 +1,103 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { Step, StyleInfo } from './types';
-import Welcome from './pages/Welcome';
-import StylePicker from './pages/StylePicker';
-import NameEntry from './pages/NameEntry';
-import Camera from './pages/Camera';
-import Processing from './pages/Processing';
-import Output from './pages/Output';
-import { useProcessing } from './hooks/useProcessing';
+import { useEffect, useState } from 'react';
+import { rememberRole, resolveRole } from './roles';
+import { useSession } from './hooks/useSession';
+import RolePicker from './screens/RolePicker';
+import EntryScreen from './screens/EntryScreen';
+import CameraScreen from './screens/CameraScreen';
+import OutputScreen from './screens/OutputScreen';
+import type { Role } from './types';
 
 /**
- * The booth state machine. The recording is processed in the BACKGROUND while
- * the guest types their name, so the wait is hidden:
+ * The booth is one app running on three screens at once:
  *
- *   welcome -> style -> camera -> name -> [processing] -> output
- *                           └ render starts here ──┘
+ *   ?role=entry    tablet at the queue   name + email + style + Start
+ *   ?role=camera   laptop at the camera  live preview, countdown, cues, progress
+ *   ?role=output   tablet at the exit    finished video + QR + past takes
  *
- * After the name screen we jump straight to the output if the render already
- * finished; otherwise we show the processing screen until it does.
+ * There is no client-side state machine any more. The backend owns the take from
+ * the Start tap through to the finished file (see backend/src/session.ts) and
+ * broadcasts a snapshot after every transition; each screen is a pure function
+ * of that snapshot. So the three devices can never disagree, and any of them can
+ * be reloaded mid-take without disturbing the others.
  */
 export default function App() {
-  const [step, setStep] = useState<Step>('welcome');
-  const [name, setName] = useState('');
-  const [style, setStyle] = useState<StyleInfo | null>(null);
-  const proc = useProcessing();
+  const [role, setRole] = useState<Role | null>(() => resolveRole());
+  const view = useSession();
 
-  const restart = useCallback(() => {
-    proc.reset();
-    setName('');
-    setStyle(null);
-    setStep('welcome');
-  }, [proc]);
+  function pick(next: Role) {
+    rememberRole(next);
+    setRole(next);
+  }
 
-  // If the background render finishes (or fails) while we're waiting on the
-  // processing screen, move on: done -> output, error stays to show the message.
+  // Keep the role in the URL so a reload (or a bookmark made later) lands on the
+  // same screen, without adding a history entry on every change.
   useEffect(() => {
-    if (step === 'processing' && proc.status === 'done' && proc.filename) {
-      setStep('output');
+    if (!role) return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('role') !== role) {
+      url.searchParams.set('role', role);
+      window.history.replaceState(null, '', url);
     }
-  }, [step, proc.status, proc.filename]);
+  }, [role]);
+
+  // A booth screen runs unattended for hours: stop the device dimming mid-take
+  // if the browser supports a wake lock (Chrome/Edge over https or localhost).
+  useWakeLock(Boolean(role));
 
   return (
     <div className="booth-bg h-full w-full overflow-hidden">
-      {step === 'welcome' && <Welcome onStart={() => setStep('style')} />}
-
-      {step === 'style' && (
-        <StylePicker
-          onBack={() => setStep('welcome')}
-          onSelect={(s) => {
-            setStyle(s);
-            setStep('camera');
-          }}
-        />
-      )}
-
-      {step === 'camera' && style && (
-        <Camera
-          style={style}
-          onChangeStyle={() => setStep('style')}
-          onCaptured={() => {
-            proc.start();    // kick off the background render...
-            setStep('name'); // ...and let the guest type while it runs
-          }}
-        />
-      )}
-
-      {step === 'name' && (
-        <NameEntry
-          onContinue={(value) => {
-            setName(value);
-            // Skip the wait entirely if the render already finished.
-            setStep(proc.status === 'done' && proc.filename ? 'output' : 'processing');
-          }}
-        />
-      )}
-
-      {step === 'processing' && (
-        <Processing
-          name={name}
-          message={proc.message}
-          progress={proc.progress}
-          elapsed={proc.elapsed}
-          done={proc.status === 'done'}
-          error={proc.error}
-        />
-      )}
-
-      {step === 'output' && proc.filename && (
-        <Output name={name} filename={proc.filename} onRestart={restart} />
-      )}
+      {!role && <RolePicker onPick={pick} />}
+      {role === 'entry' && <EntryScreen view={view} />}
+      {role === 'camera' && <CameraScreen view={view} />}
+      {role === 'output' && <OutputScreen view={view} />}
     </div>
   );
+}
+
+/**
+ * Hold a screen wake lock while the booth is running, re-acquiring it when the
+ * tab comes back to the foreground (the browser drops the lock on hide).
+ * Silently does nothing where it isn't supported — it's a nicety, not a feature.
+ */
+function useWakeLock(active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    const wakeLock = (navigator as Navigator & { wakeLock?: { request: (t: 'screen') => Promise<WakeLockSentinelLike> } }).wakeLock;
+    if (!wakeLock) return;
+
+    let sentinel: WakeLockSentinelLike | null = null;
+    let cancelled = false;
+
+    const acquire = async () => {
+      if (cancelled || document.visibilityState !== 'visible' || sentinel) return;
+      try {
+        sentinel = await wakeLock.request('screen');
+        sentinel.addEventListener('release', () => {
+          sentinel = null;
+        });
+      } catch {
+        /* denied or unsupported — nothing to do */
+      }
+    };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void acquire();
+    };
+
+    void acquire();
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
+      void sentinel?.release().catch(() => undefined);
+      sentinel = null;
+    };
+  }, [active]);
+}
+
+/** Minimal shape of a WakeLockSentinel (not in all TS DOM libs yet). */
+interface WakeLockSentinelLike {
+  release: () => Promise<void>;
+  addEventListener: (type: 'release', listener: () => void) => void;
 }

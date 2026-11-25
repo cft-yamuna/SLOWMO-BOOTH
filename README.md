@@ -11,9 +11,20 @@ DSLR (Canon EOS M50 Mark II)
    → HDMI
    → Capture Card
    → FFmpeg            ← records directly from the capture device
-   → Node.js Backend   ← controls recording + processing, WebSocket status
-   → React Frontend    ← only controls the process, never records video
+   → Node.js Backend   ← owns the take end-to-end, broadcasts state
+   → React Frontend    ← three synchronized screens, never records video
 ```
+
+The booth runs across **three screens at once**, all served by the same build:
+
+| Screen | Where | URL | What it does |
+| --- | --- | --- | --- |
+| **Entry** | Tablet at the queue | `/?role=entry` | Name, email, motion style, **Start** |
+| **Camera** | Laptop at the camera | `/?role=camera` | Live preview, 3-2-1, pose cues, progress — *display only* |
+| **Output** | Tablet at the exit | `/?role=output` | Finished video + QR, past takes scrolling by |
+
+Open the plain URL on a device once and it will ask which screen it is; the
+choice is remembered. See *The three screens* below.
 
 > The browser **never** uses `MediaRecorder` to record the real video. It only
 > shows a live preview and tells the backend when to start/stop. FFmpeg does the
@@ -23,7 +34,13 @@ DSLR (Canon EOS M50 Mark II)
 
 ## ✨ Features
 
-- Elegant, event-ready fullscreen UI (Welcome → Style → Camera → Name → Processing → Output).
+- **Three synchronized screens** — entry tablet, camera laptop and output
+  tablet, each a view of one server-owned session. Any screen can be reloaded
+  mid-take without disturbing the others.
+- Guest details (**name + email**) collected up front on the entry tablet, saved
+  with every clip and optionally inserted into a Supabase `guests` table.
+- Output screen with a **QR code** for the finished clip plus an
+  **auto-scrolling gallery** of the evening's earlier takes (tap one to replay it).
 - **Four motion styles**, each matched to a robot sequence: **Slow-Mo Spin**,
   **Bullet Time**, **Freeze Frame** and **Speed Ramp**. Each has a 3-2-1 countdown,
   on-screen cues for the guest, and its own speed curve (smooth ramps, AI slow-mo,
@@ -34,8 +51,8 @@ DSLR (Canon EOS M50 Mark II)
   normal speed, merged seamlessly. (Configurable.)
 - Always outputs **portrait 1080×1920** H.264 MP4, intelligently centre-cropped.
 - Real-time processing status via **WebSocket**.
-- Output screen with autoplay/looping preview, **Download**, **Create Another**,
-  and an optional **download QR code**.
+- Output screen with an autoplaying looping preview and a **QR code** pointing
+  at the guest's clip in the cloud.
 - Friendly error handling for missing devices, FFmpeg failures, empty clips, etc.
 
 ---
@@ -53,7 +70,9 @@ Slowmo-booth/
 │   └── src/
 │       ├── index.ts            # Express + WebSocket server
 │       ├── config.ts           # all env-driven configuration
-│       ├── bus.ts              # status event bus → WebSocket
+│       ├── bus.ts              # status + session event bus → WebSocket
+│       ├── session.ts          # the booth session: one take, three screens
+│       ├── gallery.ts          # past-takes index + poster-frame thumbnails
 │       ├── ffmpeg.ts           # record + slow-motion processing (the core)
 │       └── routes.ts           # REST API
 └── frontend/
@@ -64,16 +83,19 @@ Slowmo-booth/
     ├── tailwind.config.js
     └── src/
         ├── main.tsx
-        ├── App.tsx             # linear step state machine
+        ├── App.tsx             # picks the screen for this device's role
+        ├── roles.ts            # ?role= / localStorage role resolution
         ├── api.ts              # backend client + URLs
         ├── types.ts
-        ├── hooks/useCameraPreview.ts
-        └── pages/
-            ├── Welcome.tsx
-            ├── NameEntry.tsx
-            ├── Camera.tsx
-            ├── Processing.tsx
-            └── Output.tsx
+        ├── hooks/useSession.ts # WebSocket session sync + clock offset
+        ├── components/
+        │   ├── AutoScroller.tsx   # seamless marquee for the gallery
+        │   └── GalleryStrip.tsx   # past-takes rail
+        └── screens/
+            ├── RolePicker.tsx     # first run: which screen is this?
+            ├── EntryScreen.tsx    # 1. name + email + style + Start
+            ├── CameraScreen.tsx   # 2. preview, countdown, cues, progress
+            └── OutputScreen.tsx   # 3. video + QR + scrolling gallery
 ```
 
 ---
@@ -139,13 +161,18 @@ cp frontend/.env.example frontend/.env
    - Frontend: <http://localhost:5173>
    - Backend:  <http://localhost:4000/api/health>
 
-4. Walk through: **Start → enter name → Capture → End → watch it render →
-   Download**.
+4. Open the three screens — on one machine, three browser tabs is enough:
+   <http://localhost:5173/?role=entry>, `?role=camera` and `?role=output`.
 
-> **Note on the preview:** the browser preview is released the moment you press
-> **Capture**, because the capture device is exclusive — FFmpeg needs sole
-> access to record. During recording you'll see a "Recording…" screen with a
-> live timer. This is expected and matches how real capture-card booths behave.
+5. Walk through on the **entry** tab: name → email → style → **Start**. Watch the
+   countdown and cues on the **camera** tab, then the finished clip and its QR on
+   the **output** tab.
+
+> **Note on the preview:** the camera screen's preview is released the moment a
+> take starts, because the capture device is exclusive — FFmpeg needs sole access
+> to record. During recording that screen shows the countdown and pose cues
+> instead of a live image. This is expected and matches how real capture-card
+> booths behave.
 
 ---
 
@@ -180,14 +207,67 @@ cp frontend/.env.example frontend/.env
    file can never drop an in-progress recording. Use `npm run dev` only while
    actively changing code. Don't run both at once (they share ports 4000/5173).
 
-5. For a kiosk, open <http://localhost:5173> fullscreen (F11) on the booth screen.
+5. On the booth laptop open <http://localhost:5173/?role=camera> fullscreen (F11),
+   and point the two tablets at the entry and output URLs below.
 
 ### Running the booth from a phone/tablet on the same Wi-Fi
 
 `frontend/.env` `VITE_BACKEND_URL` is blank by default, so the UI auto-targets
-`http://<the-host-running-it>:4000`. Open
-`http://<PC-LAN-IP>:5173` on the device. The **download QR code** also points at
-the LAN URL so guests can grab their video on their phone.
+`http://<the-host-running-it>:4000`. Open `http://<PC-LAN-IP>:5173` on the device
+and pick its screen (or go straight to `?role=…`).
+
+---
+
+## 🖥️ The three screens
+
+One backend, one build, three devices. The backend owns the take from the Start
+tap to the finished file and broadcasts a **session snapshot** over the WebSocket
+after every transition; each screen simply renders that snapshot. So the devices
+can't drift apart, and any of them can be reloaded (or wake from sleep)
+mid-take and catch up instantly.
+
+```
+  ENTRY tablet            CAMERA laptop              OUTPUT tablet
+  name + email            live preview               finished video + QR
+  motion style            3-2-1 + pose cues          scrolling past takes
+  [ Start ]  ──POST──▶    ▲                          ▲
+                          └──── session snapshots ───┘  (WebSocket /ws)
+```
+
+| | |
+| --- | --- |
+| `http://<PC-LAN-IP>:5173/?role=entry` | Tablet at the queue |
+| `http://<PC-LAN-IP>:5173/?role=camera` | Laptop at the camera |
+| `http://<PC-LAN-IP>:5173/?role=output` | Tablet at the exit |
+
+Open the URL without `?role=` and the device shows a one-time picker; the choice
+is saved in that browser's `localStorage`, so a tablet relaunched from its home
+screen comes back as the same screen. To re-point a device, open it with a
+different `?role=`.
+
+**What happens on a take**
+
+1. The guest fills in name + email, picks a style and taps **Start** on the entry
+   tablet. That is the only input the booth takes.
+2. The backend goes `arming` (the camera screen drops its preview so FFmpeg can
+   take the exclusive capture device), then `recording`.
+3. The countdown, the pose cues and the auto-stop all run off the backend's
+   recording clock — snapshots carry `startedAt` and `serverNow`, and each screen
+   corrects for its own clock drift, so three devices stay frame-accurate.
+4. At the end of the countdown the backend fires the style's robot sequence over
+   OSC; at the style's length it stops capture by itself and renders.
+5. When the clip is ready the output tablet shows it with its QR code, the guest
+   is logged, and after `OUTPUT_DWELL_SECONDS` the booth returns to idle: the
+   output screen goes back to the gallery and the entry tablet unlocks.
+
+The entry tablet is locked while a take runs (two guests can't fight over one
+camera) and shows live progress instead. **Next guest** on that tablet frees the
+booth immediately — it is also the escape hatch if a take ever gets stuck, since
+it stops capture and discards the clip.
+
+The camera screen is **display only** by design: with Start on another device, a
+browser timer on a third screen can't be responsible for stopping the camera — a
+tablet going to sleep would leave FFmpeg recording forever.
 
 ---
 
@@ -212,6 +292,46 @@ the LAN URL so guests can grab their video on their phone.
 | `RIFE_GPU_ID`          | RIFE device: blank=auto, `-1`=CPU, `0`/`1`=GPU       | *(blank)*          |
 | `TMP_DIR`              | Where raw + final videos are stored                  | `tmp`              |
 | `VERBOSE_FFMPEG`       | `true` to log full FFmpeg commands                   | `false`            |
+| `OUTPUT_DWELL_SECONDS` | How long a finished clip stays on the output screen before the booth frees itself | `60` |
+| `ARM_DELAY_MS`         | Pause between Start and opening the capture device, so the camera screen can release the preview. Raise it if recording sometimes fails with "device busy" | `400` |
+| `GALLERY_LIMIT`        | Most recent takes kept in the output gallery         | `200`              |
+| `SUPABASE_GUESTS_TABLE`| Table that guest details are inserted into           | `guests`           |
+
+---
+
+## 📇 Guest details (name + email)
+
+The entry tablet requires a name and a valid-looking email. Both are stored with
+the clip in `tmp/gallery.json`, and **the email is never sent to any screen** —
+`GET /api/videos` strips it, so the output tablet can't leak another guest's
+address.
+
+If Supabase is configured, each finished take also inserts one row into the
+`SUPABASE_GUESTS_TABLE` table (default `guests`). Create it once in the Supabase
+SQL editor:
+
+```sql
+create table public.guests (
+  id         bigint generated always as identity primary key,
+  name       text,
+  email      text,
+  style      text,
+  filename   text,
+  share_url  text,
+  created_at timestamptz default now()
+);
+
+-- Only needed if you're using the anon key rather than service_role:
+alter table public.guests enable row level security;
+create policy "booth can insert" on public.guests
+  for insert to anon with check (true);
+```
+
+The insert happens **after** the cloud upload settles, so `share_url` holds the
+public link to that guest's clip. It is best-effort: a missing table, a blocked
+policy or no internet is logged and never holds up a guest's video. Nothing in
+the booth sends email — export the table from the Supabase dashboard when you
+want to mail the clips out.
 
 ---
 
@@ -220,8 +340,13 @@ the LAN URL so guests can grab their video on their phone.
 | Method | Endpoint                      | Description                                  |
 | ------ | ----------------------------- | -------------------------------------------- |
 | GET    | `/api/styles`                 | Motion styles (name, countdown, cues, length) |
-| POST   | `/api/record/start`           | Start recording (`{ name, style }`)          |
-| POST   | `/api/record/stop`            | Stop recording, begin processing (async)     |
+| GET    | `/api/session`                | Current booth snapshot (what all 3 screens render) |
+| POST   | `/api/session/start`          | Run a take (`{ name, email, style }`)        |
+| POST   | `/api/session/reset`          | Back to idle; cancels a stuck take           |
+| GET    | `/api/videos`                 | Past takes for the output gallery (`?limit=&exclude=`) |
+| GET    | `/api/thumb/:filename`        | Poster frame for a gallery item (generated on demand) |
+| POST   | `/api/record/start`           | *(legacy)* start a take without an email     |
+| POST   | `/api/record/stop`            | *(legacy)* stop the current take early       |
 | GET    | `/api/video/latest`           | Metadata for the latest processed video      |
 | GET    | `/api/video/file/:filename`   | Stream the video for playback (HTTP range)   |
 | GET    | `/api/download/:filename`     | Download the final MP4                        |
@@ -229,18 +354,27 @@ the LAN URL so guests can grab their video on their phone.
 | GET    | `/api/health`                 | Health + current capture config              |
 | WS     | `/ws`                         | Live processing status updates               |
 
-WebSocket messages: `{ type: 'status'|'done'|'error', message, progress?, filename? }`.
+WebSocket messages:
+
+- `{ type: 'session', session: { ... } }` — the snapshot the three screens render.
+  Sent on connect and after every transition. `phase` is one of `idle`, `arming`,
+  `recording`, `processing`, `ready`, `error`.
+- `{ type: 'status'|'done'|'error', message, progress?, filename? }` — raw pipeline
+  progress, kept for debugging.
+
+`POST /api/session/start` answers **409** when another guest's take is still
+running, and **400** on a missing name or malformed email.
 
 ---
 
 ## 🎬 Motion styles
 
-The guest picks a style, taps **Capture**, and the booth runs a 3-2-1 countdown
+The guest picks a style on the entry tablet, taps **Start**, and the booth runs a 3-2-1 countdown
 *while already recording*. That way the capture card's "no signal" warm-up frames
 fall inside the countdown and get cut. At zero the backend fires that style's robot
 sequence over OSC, and the screen shows cues ("Spin!", "Hold your pose"). The take
 stops automatically at the style's length. All times below are on the recording
-clock (0 = Capture tapped, action starts at 3s):
+clock (0 = Start tapped, action starts at 3s):
 
 | Style            | Speed curve (playback speed)                                       | Ends with            | Output |
 | ---------------- | ------------------------------------------------------------------ | -------------------- | ------ |
