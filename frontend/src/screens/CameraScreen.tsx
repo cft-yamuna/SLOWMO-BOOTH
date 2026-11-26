@@ -125,6 +125,7 @@ export default function CameraScreen({ view }: { view: SessionView }) {
         {phase === 'arming' && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-5 bg-gradient-to-b from-[#1a0b0b] to-black text-center">
             <p className="heading-serif text-4xl text-white/90">Get into position…</p>
+            {session?.status && <p className="text-lg text-white/50">{session.status}</p>}
           </div>
         )}
 

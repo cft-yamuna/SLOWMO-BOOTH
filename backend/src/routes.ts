@@ -14,6 +14,7 @@
  *   GET  /api/devices          (Windows) list dshow capture devices
  *   GET  /api/health           health + current config snapshot
  *   GET  /api/styles           the motion styles (timeline cues, record length)
+ *   GET  /api/kuka/state       KUKA status as reported by the booth-bridge
  */
 import { Router, type Request, type Response } from 'express';
 import fs from 'node:fs';
@@ -28,6 +29,7 @@ import {
   PREVIEW_BOUNDARY,
 } from './ffmpeg.js';
 import { triggerRobot } from './osc.js';
+import { kukaEnabled, kukaState } from './kuka.js';
 import { isStyleId, oscAddressFor, publicStyles } from './styles.js';
 import { endTakeEarly, getSession, pendingRenders, resetSession, startSession } from './session.js';
 import { ensureThumb, listPublic } from './gallery.js';
@@ -186,6 +188,20 @@ router.post('/osc/trigger', async (req: Request, res: Response) => {
   const style = req.body?.style;
   const sent = await triggerRobot(isStyleId(style) ? oscAddressFor(style) : undefined);
   res.json({ ok: true, sent });
+});
+
+// --- KUKA robot (through BoothControl's booth-bridge) ----------------------
+// What the bridge reports right now — handy for checking the link before a show.
+router.get('/kuka/state', async (_req: Request, res: Response) => {
+  if (!kukaEnabled()) {
+    res.json({ ok: true, enabled: false });
+    return;
+  }
+  try {
+    res.json({ ok: true, enabled: true, ...(await kukaState()) });
+  } catch (err) {
+    res.json({ ok: false, enabled: true, error: (err as Error).message });
+  }
 });
 
 // --- Latest processed video metadata ---------------------------------------

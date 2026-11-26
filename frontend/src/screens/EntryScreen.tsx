@@ -299,6 +299,10 @@ function LiveStatus({ view, onRetry }: { view: SessionView; onRetry: () => void 
           </>
         )}
 
+        {phase === 'arming' && session.status && (
+          <p className="mt-6 text-sm text-white/55">{session.status}</p>
+        )}
+
         {phase === 'error' && (
           <>
             <p className="mt-6 rounded-2xl bg-red-950/70 px-5 py-3 text-sm text-red-200">

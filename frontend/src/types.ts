@@ -39,6 +39,8 @@ export interface SessionSnapshot {
   cues: Array<{ at: number; text: string }>;
   startedAt: number | null;
   error: string | null;
+  /** Short progress line while arming (e.g. the robot moving into place). */
+  status: string | null;
   /** A clip that failed to render; shown on the entry tablet until the next take. */
   notice: string | null;
   /** The newest finished clip; stays until a newer one replaces it. */

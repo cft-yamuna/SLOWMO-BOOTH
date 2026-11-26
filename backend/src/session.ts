@@ -47,10 +47,12 @@ import {
   type PublicGalleryEntry,
 } from './gallery.js';
 import { recordGuest, supabaseEnabled } from './supabase.js';
+import { kukaCancel, kukaEnabled, kukaPrepare } from './kuka.js';
 
 /**
  *  idle       waiting for a guest; the camera screen shows the live preview
- *  arming     Start tapped; preview closing, capture device opening
+ *  arming     Start tapped; KUKA moving to the shot's start pose (when
+ *             enabled), then preview closing and capture device opening
  *  recording  FFmpeg is capturing; countdown then cues run off `startedAt`
  *  error      the take couldn't be captured; the message is in `error`
  */
@@ -72,6 +74,8 @@ export interface SessionSnapshot {
   /** SERVER epoch ms of the recording clock's zero (null until recording). */
   startedAt: number | null;
   error: string | null;
+  /** Short progress line for the arming phase (e.g. the robot moving into place). */
+  status: string | null;
   /** A clip that failed to render in the background; shown on the entry tablet
    *  until the next take starts, so a lost clip is never silent. */
   notice: string | null;
@@ -103,6 +107,7 @@ function blank(): TakeState {
     cues: [],
     startedAt: null,
     error: null,
+    status: null,
   };
 }
 
@@ -196,6 +201,23 @@ export async function startSession(input: StartInput): Promise<SessionSnapshot> 
   };
   publish();
 
+  // KUKA: bring the camera arm round to this style's start pose before
+  // anything is recorded. GO is sent at the end of the countdown (ffmpeg.ts).
+  if (kukaEnabled()) {
+    patch({ status: 'Camera moving into position…' });
+    try {
+      await kukaPrepare(style, superseded);
+    } catch (err) {
+      if (!superseded()) fail(err instanceof Error ? err.message : 'The robot is not ready.');
+      throw err;
+    }
+    if (superseded()) {
+      await kukaCancel();
+      return getSession();
+    }
+    patch({ status: null });
+  }
+
   // Close the camera screen's MJPEG preview and give it a beat to actually
   // disconnect: the capture device is exclusive, so FFmpeg can't open it for
   // recording while the preview still holds it.
@@ -203,7 +225,10 @@ export async function startSession(input: StartInput): Promise<SessionSnapshot> 
   await delay(Math.max(0, config.armDelayMs));
 
   // The booth may have been reset during that beat.
-  if (superseded()) return getSession();
+  if (superseded()) {
+    await kukaCancel();
+    return getSession();
+  }
 
   try {
     // The robot is fired server-side at the end of the countdown by startRecording.
@@ -212,6 +237,7 @@ export async function startSession(input: StartInput): Promise<SessionSnapshot> 
       // Reset while the device was opening. Only stop the capture if no newer
       // take has begun since.
       if (state.takeId === takeId) await discardCapture();
+      await kukaCancel();
       return getSession();
     }
     patch({ phase: 'recording', startedAt: Date.now() - elapsedMs });
@@ -265,6 +291,8 @@ export async function endTakeEarly(): Promise<void> {
 
 function fail(message: string) {
   clearTimers();
+  // A take that dies before GO sends the robot home; after GO this is a no-op.
+  void kukaCancel();
   patch({ phase: 'error', error: message });
   // Clears itself, so an unattended booth never stays stuck on an error.
   idleTimer = setTimeout(goIdle, Math.max(1, config.errorDwellSeconds) * 1000);
@@ -412,6 +440,7 @@ export async function resetSession(): Promise<SessionSnapshot> {
   } else {
     clearTimers();
     await discardCapture();
+    await kukaCancel();
   }
   goIdle();
   return getSession();

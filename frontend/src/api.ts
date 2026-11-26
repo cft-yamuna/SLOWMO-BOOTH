@@ -15,11 +15,11 @@ export const BACKEND =
 
 export const WS_URL = BACKEND.replace(/^http/, 'ws') + '/ws';
 
-async function postJson(path: string, body?: unknown) {
+async function postJson(path: string, body?: unknown, timeoutMs = 15_000) {
   // Never let a request hang the UI forever (e.g. if the backend is wedged or
-  // was restarted). 15s comfortably covers start/stop, which respond in <5s.
+  // was restarted). 15s comfortably covers stop/reset, which respond in <5s.
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res: Response;
   try {
     res = await fetch(`${BACKEND}${path}`, {
@@ -62,7 +62,9 @@ export const api = {
    * "booth is busy" if another guest's take is still running.
    */
   async startSession(input: { name: string; email: string; style: StyleId }): Promise<SessionSnapshot> {
-    const res = await postJson('/api/session/start', input);
+    // Long timeout: with the KUKA enabled, start only answers once the robot
+    // has reached the shot's start pose and capture is running.
+    const res = await postJson('/api/session/start', input, 90_000);
     return res.session as SessionSnapshot;
   },
   /** Current booth snapshot — used once on load, before the socket opens. */

@@ -212,6 +212,16 @@ export const config = {
   oscPort: Number(process.env.OSC_PORT ?? 9012), // OSC_C "Listen Port"
   oscAddress: process.env.OSC_ADDRESS || '/robot/sequence1/run',
 
+  // --- KUKA (via BoothControl's booth-bridge.js) -----------------------------
+  // When enabled, Start first brings the KUKA to the chosen style's start pose
+  // (shot 1 Speed Ramp, 2 Freeze Frame, 3 Bullet Time, 4 Slow-Mo Spin), then
+  // records, and sends GO at the end of the 3-2-1. See kuka.ts.
+  kukaEnabled: bool(process.env.KUKA_ENABLED, false),
+  kukaBridgeUrl: (process.env.KUKA_BRIDGE_URL || 'http://127.0.0.1:8080').replace(/\/$/, ''),
+  // Longest wait for the robot to get home (from a previous take) and then
+  // reach the start pose, before the take is abandoned.
+  kukaReadyTimeoutMs: Number(process.env.KUKA_READY_TIMEOUT_MS ?? 45000),
+
   isWindows: platform === 'win32',
   verboseFfmpeg: bool(process.env.VERBOSE_FFMPEG, false),
 };

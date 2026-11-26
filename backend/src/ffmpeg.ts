@@ -17,6 +17,7 @@ import { config } from './config.js';
 import { bus } from './bus.js';
 import { publishToSupabase, supabaseEnabled } from './supabase.js';
 import { triggerRobot } from './osc.js';
+import { kukaGo } from './kuka.js';
 import { STYLES, oscAddressFor, type StyleId } from './styles.js';
 import { renderStyle } from './timeline.js';
 
@@ -358,6 +359,7 @@ export async function startRecording(
       state.robotTimer = setTimeout(() => {
         state.robotTimer = null;
         void triggerRobot(address);
+        void kukaGo();
       }, robotDelay);
       return { rawPath, elapsedMs: Date.now() - startedAt };
     } catch (err) {
