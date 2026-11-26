@@ -2,83 +2,77 @@ import { useCallback, useEffect, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { api } from '../api';
 import GalleryStrip from '../components/GalleryStrip';
-import { recordingElapsed, useTick, type SessionView } from '../hooks/useSession';
-import type { GalleryItem, SessionSnapshot } from '../types';
+import type { SessionView } from '../hooks/useSession';
+import type { GalleryItem } from '../types';
+
+/** How long a tapped past clip plays before the latest one comes back. */
+const PICKED_SECONDS = 60;
 
 /**
  * SCREEN 3 — the output tablet by the exit.
  *
  * Two regions, always both on screen:
- *   MAIN     the just-finished video with its QR code; between takes it shows
- *            the booth's live status, or whichever past clip someone tapped.
- *   GALLERY  tonight's earlier takes, scrolling by on their own — down the side
- *            on a wide screen, along the bottom on a portrait tablet.
+ *   MAIN     the latest finished video with its QR code. It stays there, looping,
+ *            until a newer one is ready — no progress, no booth status.
+ *   GALLERY  earlier takes, scrolling by on their own — down the side on a wide
+ *            screen, along the bottom on a portrait tablet. Tapping one plays it
+ *            in the main area for a while.
  *
  * The QR points at the public Supabase URL for the clip, so a guest can scan it
- * on any network. It only appears once the background upload has finished: a QR
- * pointing at a LAN address is useless on a phone, so we show the upload's state
- * instead of a code that can't work.
+ * on any network. It fades in once the background upload has finished: a QR
+ * pointing at a LAN address is useless on a phone.
  */
 export default function OutputScreen({ view }: { view: SessionView }) {
-  const { session } = view;
-  const phase = session?.phase ?? 'idle';
+  const latest = view.session?.latest ?? null;
+  const latestFilename = latest?.filename ?? null;
 
   const [items, setItems] = useState<GalleryItem[]>([]);
-  /** A past clip someone tapped in the gallery; cleared when a new take lands. */
+  /** A past clip someone tapped in the gallery. */
   const [picked, setPicked] = useState<GalleryItem | null>(null);
   const wide = useIsWide();
 
-  const liveFilename = phase === 'ready' ? session?.filename ?? null : null;
-
   const loadGallery = useCallback(() => {
     api
-      .fetchVideos(40, liveFilename)
+      .fetchVideos(40, latestFilename)
       .then(setItems)
       .catch(() => {
         /* a stale gallery is fine; the next poll will catch up */
       });
-  }, [liveFilename]);
+  }, [latestFilename]);
 
-  // Refresh when a take finishes (so it joins the rail) and slowly otherwise, to
-  // pick up clips recorded before this screen was opened.
+  // Refresh when a new clip lands (the previous one joins the rail) and slowly
+  // otherwise, to pick up share links that resolved later.
   useEffect(() => {
     loadGallery();
     const id = window.setInterval(loadGallery, 20_000);
     return () => window.clearInterval(id);
   }, [loadGallery]);
 
-  // A fresh take always takes over the main area from a tapped clip.
-  const takeId = session?.takeId ?? 0;
-  useEffect(() => {
-    if (phase === 'ready') setPicked(null);
-  }, [phase, takeId]);
+  // A new clip always takes over from a tapped one…
+  useEffect(() => setPicked(null), [latestFilename]);
 
-  const showLive = phase === 'ready' && session?.filename && !picked;
+  // …and a tapped one steps aside by itself.
+  useEffect(() => {
+    if (!picked) return;
+    const id = window.setTimeout(() => setPicked(null), PICKED_SECONDS * 1000);
+    return () => window.clearTimeout(id);
+  }, [picked]);
+
+  const shown = picked ?? latest;
 
   return (
     <div className={`flex h-full w-full ${wide ? 'flex-row' : 'flex-col'}`}>
       {/* --- MAIN --- */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center p-4 sm:p-6">
-        {showLive && session ? (
+        {shown ? (
           <VideoHero
-            key={session.filename ?? 'live'}
-            filename={session.filename as string}
-            name={session.guest.name}
-            shareUrl={session.shareUrl}
-            shareStatus={session.shareStatus}
-            fresh
-          />
-        ) : picked ? (
-          <VideoHero
-            key={picked.filename}
-            filename={picked.filename}
-            name={picked.name}
-            shareUrl={picked.shareUrl ?? null}
-            shareStatus={picked.shareStatus}
-            onClose={() => setPicked(null)}
+            key={shown.filename}
+            item={shown}
+            fresh={!picked}
+            onClose={picked ? () => setPicked(null) : undefined}
           />
         ) : (
-          <IdlePanel view={view} />
+          view.session && <Welcome />
         )}
       </div>
 
@@ -111,21 +105,16 @@ export default function OutputScreen({ view }: { view: SessionView }) {
 // ---------------------------------------------------------------------------
 
 function VideoHero({
-  filename,
-  name,
-  shareUrl,
-  shareStatus,
-  fresh = false,
+  item,
+  fresh,
   onClose,
 }: {
-  filename: string;
-  name: string;
-  shareUrl: string | null;
-  shareStatus: GalleryItem['shareStatus'];
-  /** True for the take that just finished — gets the celebratory heading. */
-  fresh?: boolean;
+  item: GalleryItem;
+  /** True for the latest clip, false for a past one tapped in the gallery. */
+  fresh: boolean;
   onClose?: () => void;
 }) {
+  const { filename, name, shareUrl, shareStatus } = item;
   const [videoError, setVideoError] = useState(false);
 
   return (
@@ -155,7 +144,7 @@ function VideoHero({
       <div className="flex max-w-xs flex-col items-start justify-center gap-5">
         <div>
           {fresh && (
-            <p className="mb-1 text-xs uppercase tracking-[0.3em] text-gold-light">✦ Just captured</p>
+            <p className="mb-1 text-xs uppercase tracking-[0.3em] text-gold-light">✦ Latest moment</p>
           )}
           <h2 className="heading-serif text-3xl leading-tight xl:text-4xl">
             {name ? (
@@ -168,12 +157,14 @@ function VideoHero({
               'Your slow-motion moment'
             )}
           </h2>
-          <p className="mt-2 text-white/60">
-            {fresh ? 'Scan the code to take your clip home.' : 'Scan to watch this clip again.'}
-          </p>
+          {shareStatus === 'ready' && (
+            <p className="mt-2 text-white/60">
+              {fresh ? 'Scan the code to take your clip home.' : 'Scan to watch this clip again.'}
+            </p>
+          )}
         </div>
 
-        <ShareQr shareUrl={shareUrl} shareStatus={shareStatus} />
+        <ShareQr shareUrl={shareUrl ?? null} shareStatus={shareStatus} />
 
         {onClose && (
           <button
@@ -191,7 +182,7 @@ function VideoHero({
 /**
  * The QR panel. Four states, because a code that can't be scanned usefully is
  * worse than an honest message:
- *   pending  cloud upload still running
+ *   pending  cloud upload still running: the space is kept, the code fades in
  *   ready    public URL — a real, scannable code
  *   off      cloud sharing isn't configured on this booth
  *   failed   the upload didn't make it
@@ -206,7 +197,11 @@ function ShareQr({
   const ready = shareStatus === 'ready' && Boolean(shareUrl);
 
   return (
-    <div className="flex h-[232px] w-[216px] shrink-0 flex-col items-center justify-center gap-2 rounded-2xl bg-white p-4">
+    <div
+      className={`flex h-[232px] w-[216px] shrink-0 flex-col items-center justify-center gap-2 rounded-2xl bg-white p-4 transition-opacity duration-700 ${
+        shareStatus === 'pending' ? 'opacity-0' : 'opacity-100'
+      }`}
+    >
       {ready ? (
         <>
           <QRCodeSVG value={shareUrl as string} size={180} includeMargin={false} />
@@ -214,14 +209,7 @@ function ShareQr({
             Scan to watch &amp; download on your phone
           </span>
         </>
-      ) : shareStatus === 'pending' ? (
-        <>
-          <div className="flex h-[180px] w-[180px] items-center justify-center">
-            <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-black/15 border-t-black/60" />
-          </div>
-          <span className="text-[11px] text-black/60">Generating QR code…</span>
-        </>
-      ) : (
+      ) : shareStatus === 'pending' ? null : (
         <div className="flex h-[180px] w-[180px] flex-col items-center justify-center gap-2 text-center">
           <span className="text-3xl">{shareStatus === 'off' ? '📁' : '📶'}</span>
           <span className="px-2 text-[11px] leading-snug text-black/60">
@@ -236,86 +224,24 @@ function ShareQr({
 }
 
 // ---------------------------------------------------------------------------
-// Main area between takes
+// Before the very first clip
 // ---------------------------------------------------------------------------
 
-/** What the main area shows when there's no finished video to display. */
-function IdlePanel({ view }: { view: SessionView }) {
-  const { session, connected, offset } = view;
-  const phase = session?.phase ?? 'idle';
-  const now = useTick(phase === 'recording' ? 100 : 500, true);
-  const elapsed = recordingElapsed(session, offset, now);
-
-  const live = describe(session, phase, elapsed);
-
+function Welcome() {
   return (
     <div className="animate-fade-up flex max-w-xl flex-col items-center justify-center px-6 text-center">
       <span className="mb-5 inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-4 py-1.5 text-xs uppercase tracking-[0.3em] text-gold-light">
         ✦ Cinematic Photo Booth
       </span>
-
       <h1 className="heading-serif text-5xl sm:text-6xl">
         <span className="shimmer-text">SlowMo Booth</span>
       </h1>
-
-      {live ? (
-        <>
-          <p className="mt-8 text-2xl text-white/85">{live.headline}</p>
-          {live.detail && <p className="mt-2 text-white/50">{live.detail}</p>}
-          {phase === 'processing' && session && (
-            <div className="mt-8 h-2 w-64 max-w-[70vw] overflow-hidden rounded-full bg-white/10">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-gold to-gold-light transition-all duration-500"
-                style={{ width: `${Math.max(5, Math.min(100, session.progress))}%` }}
-              />
-            </div>
-          )}
-        </>
-      ) : (
-        <p className="mt-8 max-w-md text-lg leading-relaxed text-white/55">
-          Your finished video appears here with a QR code to take it home. Start at the
-          tablet by the queue.
-        </p>
-      )}
-
-      {!connected && (
-        <p className="mt-8 rounded-full bg-amber-500/10 px-4 py-1.5 text-xs text-amber-200">
-          Reconnecting to the booth server…
-        </p>
-      )}
+      <p className="mt-8 max-w-md text-lg leading-relaxed text-white/55">
+        Your finished video appears here with a QR code to take it home. Start at the tablet
+        by the queue.
+      </p>
     </div>
   );
-}
-
-function describe(
-  session: SessionSnapshot | null,
-  phase: SessionSnapshot['phase'],
-  elapsed: number,
-): { headline: string; detail?: string } | null {
-  if (!session) return null;
-  const who = session.guest.name;
-  switch (phase) {
-    case 'arming':
-      return { headline: who ? `${who} is getting ready…` : 'Getting ready…' };
-    case 'recording': {
-      const counting = elapsed < session.countdown;
-      return counting
-        ? {
-            headline: `Starting in ${Math.max(1, Math.ceil(session.countdown - elapsed))}…`,
-            detail: session.styleName ?? undefined,
-          }
-        : { headline: 'Rolling!', detail: session.styleName ?? undefined };
-    }
-    case 'processing':
-      return {
-        headline: who ? `Creating ${who}'s slow-motion…` : 'Creating the slow-motion…',
-        detail: session.message,
-      };
-    case 'error':
-      return { headline: 'That take needs another go', detail: session.error ?? undefined };
-    default:
-      return null;
-  }
 }
 
 // ---------------------------------------------------------------------------

@@ -37,6 +37,10 @@ export interface GalleryEntry {
 /** What the frontend is allowed to see — no email on the wire. */
 export type PublicGalleryEntry = Omit<GalleryEntry, 'email'>;
 
+function toPublic({ email: _email, ...rest }: GalleryEntry): PublicGalleryEntry {
+  return rest;
+}
+
 function indexPath() {
   return path.join(config.tmpDir, 'gallery.json');
 }
@@ -64,7 +68,9 @@ function readIndex(): GalleryEntry[] {
         style: typeof e.style === 'string' ? e.style : null,
         createdAt: Number(e.createdAt) || 0,
         shareUrl: typeof e.shareUrl === 'string' ? e.shareUrl : undefined,
-        shareStatus: e.shareStatus === 'ready' || e.shareStatus === 'pending' || e.shareStatus === 'failed' ? e.shareStatus : 'off',
+        // 'pending' on disk means the backend stopped mid-upload: nothing is
+        // going to finish it, so don't leave that clip waiting for a QR forever.
+        shareStatus: e.shareStatus === 'pending' ? 'failed' : e.shareStatus === 'ready' || e.shareStatus === 'failed' ? e.shareStatus : 'off',
       }));
   } catch {
     return []; // first run, or a corrupted file — rebuilt from disk below
@@ -108,11 +114,13 @@ function reconcile(list: GalleryEntry[]): GalleryEntry[] {
   const seeded: GalleryEntry[] = [];
   for (const filename of files) {
     if (known.has(filename)) continue;
-    let createdAt = Date.now();
+    let createdAt: number;
     try {
-      createdAt = fs.statSync(path.join(videosDir(), filename)).mtimeMs;
+      const stat = fs.statSync(path.join(videosDir(), filename));
+      if (stat.size === 0) continue; // left behind by a failed render
+      createdAt = stat.mtimeMs;
     } catch {
-      /* keep the fallback */
+      continue;
     }
     seeded.push({
       filename,
@@ -177,7 +185,14 @@ export function listPublic(limit = 40, excludeFilename?: string | null): PublicG
   return entries
     .filter((e) => e.filename !== excludeFilename)
     .slice(0, Math.max(0, limit))
-    .map(({ email: _email, ...rest }) => rest);
+    .map(toPublic);
+}
+
+/** The newest clip that can be played from disk, or null if there are none. */
+export function newestPlayable(): PublicGalleryEntry | null {
+  entries = reconcile(load());
+  const entry = entries.find((e) => fs.existsSync(path.join(videosDir(), e.filename)));
+  return entry ? toPublic(entry) : null;
 }
 
 /** Full entry (including email) — for the Supabase guests insert. */

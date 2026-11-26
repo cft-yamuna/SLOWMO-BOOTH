@@ -4,20 +4,23 @@
  * The booth runs on three devices at once:
  *
  *   ENTRY  (tablet)  name + email + style + Start   → starts the take
- *   CAMERA (laptop)  live DSLR/HDMI preview, countdown, cues, progress
- *   OUTPUT (tablet)  finished video + QR, plus a scrolling gallery of past takes
+ *   CAMERA (laptop)  live DSLR/HDMI preview, countdown, cues
+ *   OUTPUT (tablet)  the latest finished video + QR, plus a scrolling gallery
  *
  * None of them owns the flow: this module does. The Start tap is the ONLY input,
  * and from there the backend drives everything — arm, record, fire the robot,
- * auto-stop at the style's length, process, publish, then return to idle. Every
- * transition is broadcast as a snapshot over the WebSocket, so each screen is a
- * pure function of the snapshot and a screen that joins (or reloads) mid-take
- * catches up instantly.
+ * auto-stop at the style's length. Every transition is broadcast as a snapshot
+ * over the WebSocket, so each screen is a pure function of the snapshot and a
+ * screen that joins (or reloads) mid-take catches up instantly.
  *
- * Why server-owned: the laptop used to run the countdown and call /record/stop.
- * With the Start button on a different device, a browser timer on a third screen
- * can no longer be in charge of stopping the camera — a tablet going to sleep
- * would leave FFmpeg recording forever.
+ * Nobody waits for the render. The moment capture stops, the clip joins a
+ * background queue (one render at a time) and the booth is idle again: the entry
+ * tablet takes the next guest and the camera laptop is back on its preview. The
+ * output tablet keeps showing `latest` until a newer clip replaces it.
+ *
+ * Why server-owned: with the Start button on a different device, a browser timer
+ * on a third screen can't be in charge of stopping the camera — a tablet going
+ * to sleep would leave FFmpeg recording forever.
  *
  * Timing: snapshots carry `startedAt` (the recording clock's zero) and
  * `serverNow`, both on the SERVER clock. Screens derive their countdown and cues
@@ -25,31 +28,33 @@
  * frame-accurate agreement.
  */
 import fs from 'node:fs';
-import { bus, type StatusEvent } from './bus.js';
+import { bus } from './bus.js';
 import { config } from './config.js';
 import { DEFAULT_STYLE, STYLES, type StyleId } from './styles.js';
 import {
-  getLatest,
   isRecording,
   processPipeline,
   startRecording,
   stopPreview,
   stopRecording,
 } from './ffmpeg.js';
-import { addEntry, ensureThumb, getEntry, patchEntry } from './gallery.js';
+import {
+  addEntry,
+  ensureThumb,
+  getEntry,
+  newestPlayable,
+  patchEntry,
+  type PublicGalleryEntry,
+} from './gallery.js';
 import { recordGuest, supabaseEnabled } from './supabase.js';
 
 /**
  *  idle       waiting for a guest; the camera screen shows the live preview
  *  arming     Start tapped; preview closing, capture device opening
  *  recording  FFmpeg is capturing; countdown then cues run off `startedAt`
- *  processing capture finished; slow-motion render in progress
- *  ready      video done; output screen shows it with the QR
- *  error      something failed; the message is in `error`
+ *  error      the take couldn't be captured; the message is in `error`
  */
-export type SessionPhase = 'idle' | 'arming' | 'recording' | 'processing' | 'ready' | 'error';
-
-export type ShareStatus = 'off' | 'pending' | 'ready' | 'failed';
+export type SessionPhase = 'idle' | 'arming' | 'recording' | 'error';
 
 export interface SessionSnapshot {
   /** Increments once per take, so screens can tell a new take from an update. */
@@ -66,29 +71,27 @@ export interface SessionSnapshot {
   cues: Array<{ at: number; text: string }>;
   /** SERVER epoch ms of the recording clock's zero (null until recording). */
   startedAt: number | null;
-  message: string;
-  progress: number;
-  filename: string | null;
-  shareUrl: string | null;
-  shareStatus: ShareStatus;
   error: string | null;
-  /** Seconds the finished video stays up before the booth returns to idle. */
-  dwellSeconds: number;
-  /** SERVER epoch ms at which the video became ready (null until then). */
-  readyAt: number | null;
+  /** A clip that failed to render in the background; shown on the entry tablet
+   *  until the next take starts, so a lost clip is never silent. */
+  notice: string | null;
+  /** The newest finished clip. Stays put until a newer one replaces it. */
+  latest: PublicGalleryEntry | null;
   /** SERVER epoch ms when this snapshot was built — lets screens correct for
    *  their own clock drift. */
   serverNow: number;
 }
 
+type TakeState = Omit<SessionSnapshot, 'serverNow' | 'latest' | 'notice'>;
+
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Guard against a render that never reports back, so the booth can't wedge. */
-const PROCESSING_TIMEOUT_MS = 10 * 60 * 1000;
-/** How long to keep watching for the background cloud upload to resolve. */
-const SHARE_WATCH_MS = 2 * 60 * 1000;
+/** Give up waiting on a wedged render so it can't block the queue all night. */
+const RENDER_TIMEOUT_MS = 15 * 60 * 1000;
+/** After this long, stop waiting for the QR and log the guest without a link. */
+const UPLOAD_TIMEOUT_MS = 2 * 60 * 1000;
 
-function blank(): Omit<SessionSnapshot, 'serverNow'> {
+function blank(): TakeState {
   return {
     takeId: 0,
     phase: 'idle',
@@ -99,51 +102,49 @@ function blank(): Omit<SessionSnapshot, 'serverNow'> {
     recordSeconds: 0,
     cues: [],
     startedAt: null,
-    message: '',
-    progress: 0,
-    filename: null,
-    shareUrl: null,
-    shareStatus: 'off',
     error: null,
-    dwellSeconds: config.outputDwellSeconds,
-    readyAt: null,
   };
 }
 
 let state = blank();
 let takeCounter = 0;
+let notice: string | null = null;
+/** Restored from the gallery, so a backend restart doesn't blank the output. */
+let latest: PublicGalleryEntry | null = newestPlayable();
 
-/** Emails are kept out of the broadcast snapshot — they only go to Supabase. */
-const guestEmails = new Map<number, string>();
+/** Email of the guest being recorded. Never enters a snapshot — it only goes to
+ *  the gallery index and Supabase. */
+let guestEmail = '';
 
 let autoStopTimer: NodeJS.Timeout | null = null;
 let idleTimer: NodeJS.Timeout | null = null;
-let processingTimer: NodeJS.Timeout | null = null;
-let shareTimer: NodeJS.Timeout | null = null;
+/** Set while a finished take's capture is being closed. */
+let ending: Promise<void> | null = null;
 
-function clearTimer(t: NodeJS.Timeout | null) {
-  if (t) clearTimeout(t);
-  return null;
-}
-
-function clearAllTimers() {
-  autoStopTimer = clearTimer(autoStopTimer);
-  idleTimer = clearTimer(idleTimer);
-  processingTimer = clearTimer(processingTimer);
-  shareTimer = clearTimer(shareTimer);
+function clearTimers() {
+  if (autoStopTimer) clearTimeout(autoStopTimer);
+  if (idleTimer) clearTimeout(idleTimer);
+  autoStopTimer = idleTimer = null;
 }
 
 /** Current snapshot, stamped with the server clock. */
 export function getSession(): SessionSnapshot {
-  return { ...state, serverNow: Date.now() };
+  return { ...state, notice, latest, serverNow: Date.now() };
 }
 
 function publish() {
   bus.session(getSession());
 }
 
-function patch(next: Partial<Omit<SessionSnapshot, 'serverNow'>>) {
+function patch(next: Partial<TakeState>) {
   state = { ...state, ...next };
+  publish();
+}
+
+function goIdle() {
+  clearTimers();
+  guestEmail = '';
+  state = { ...blank(), takeId: takeCounter };
   publish();
 }
 
@@ -161,8 +162,9 @@ export interface StartInput {
  * Begin a take: arm the camera, start capture, fire the robot at the end of the
  * countdown (handled inside startRecording), and schedule the auto-stop.
  *
- * Throws if a take is already running, or if capture can't start — the entry
- * tablet surfaces that straight back to the guest.
+ * Throws if a take is already being captured, or if capture can't start — the
+ * entry tablet surfaces that straight back to the guest. A render in the
+ * background does not count as busy.
  */
 export async function startSession(input: StartInput): Promise<SessionSnapshot> {
   if (state.phase !== 'idle') {
@@ -174,10 +176,13 @@ export async function startSession(input: StartInput): Promise<SessionSnapshot> 
   const style = input.style ?? DEFAULT_STYLE;
   const def = STYLES[style];
 
-  clearAllTimers();
+  clearTimers();
   takeCounter += 1;
   const takeId = takeCounter;
+  const superseded = () => state.takeId !== takeId || state.phase !== 'arming';
 
+  guestEmail = input.email;
+  notice = null;
   state = {
     ...blank(),
     takeId,
@@ -188,10 +193,7 @@ export async function startSession(input: StartInput): Promise<SessionSnapshot> 
     countdown: def.countdown,
     recordSeconds: def.recordSeconds,
     cues: def.cues,
-    message: 'Get ready…',
-    progress: 0,
   };
-  guestEmails.set(takeId, input.email);
   publish();
 
   // Close the camera screen's MJPEG preview and give it a beat to actually
@@ -200,25 +202,26 @@ export async function startSession(input: StartInput): Promise<SessionSnapshot> 
   stopPreview();
   await delay(Math.max(0, config.armDelayMs));
 
-  // The guest may have been cancelled (or the booth reset) during that beat.
-  if (state.takeId !== takeId || state.phase !== 'arming') return getSession();
+  // The booth may have been reset during that beat.
+  if (superseded()) return getSession();
 
   try {
-    // No email/name is needed by FFmpeg beyond the filename slug. The robot is
-    // fired server-side at the end of the countdown by startRecording.
+    // The robot is fired server-side at the end of the countdown by startRecording.
     const { elapsedMs } = await startRecording(input.name, style);
-    patch({
-      phase: 'recording',
-      startedAt: Date.now() - elapsedMs,
-      message: 'Recording…',
-      progress: 0,
-    });
+    if (superseded()) {
+      // Reset while the device was opening. Only stop the capture if no newer
+      // take has begun since.
+      if (state.takeId === takeId) await discardCapture();
+      return getSession();
+    }
+    patch({ phase: 'recording', startedAt: Date.now() - elapsedMs });
 
     const remaining = def.recordSeconds * 1000 - elapsedMs;
     autoStopTimer = setTimeout(() => void endTake(takeId), Math.max(0, remaining));
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not start the camera.';
-    fail(message, takeId);
+    if (!superseded()) {
+      fail(err instanceof Error ? err.message : 'Could not start the camera.');
+    }
     throw err;
   }
 
@@ -226,30 +229,30 @@ export async function startSession(input: StartInput): Promise<SessionSnapshot> 
 }
 
 // ---------------------------------------------------------------------------
-// Finish a take: stop capture, then render
+// Finish a take: stop capture, queue the render, free the booth
 // ---------------------------------------------------------------------------
 
-/** Stop capture and start the render. Safe to call twice. */
-async function endTake(takeId: number): Promise<void> {
-  if (state.takeId !== takeId || state.phase !== 'recording') return;
-  autoStopTimer = clearTimer(autoStopTimer);
+/** Stop capture, queue the render and go idle. Safe to call twice. */
+function endTake(takeId: number): Promise<void> {
+  if (ending) return ending;
+  if (state.takeId !== takeId || state.phase !== 'recording') return Promise.resolve();
+  clearTimers();
 
-  patch({ phase: 'processing', message: 'Finalizing recording…', progress: 5 });
-
-  // Never let a wedged render keep the booth locked for the rest of the event.
-  processingTimer = setTimeout(() => {
-    fail('The render took too long and was abandoned. Please try again.', takeId);
-  }, PROCESSING_TIMEOUT_MS);
-
-  try {
-    const { rawPath, name, style } = await stopRecording();
-    // processPipeline reports progress / done / error over the bus; the listener
-    // at the bottom of this file turns those into session transitions.
-    await processPipeline(rawPath, name, style);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Processing failed unexpectedly.';
-    fail(message, takeId);
-  }
+  const email = guestEmail;
+  ending = (async () => {
+    try {
+      // Stays in `recording` until FFmpeg has let go of the device: the camera
+      // screen reopens its preview the instant the booth goes idle.
+      const { rawPath, name, style } = await stopRecording();
+      enqueueRender({ rawPath, name, email, style });
+      goIdle();
+    } catch (err) {
+      fail(err instanceof Error ? err.message : 'Could not save the recording.');
+    } finally {
+      ending = null;
+    }
+  })();
+  return ending;
 }
 
 /** Stop the current take early (used by the legacy POST /api/record/stop). */
@@ -260,82 +263,112 @@ export async function endTakeEarly(): Promise<void> {
   await endTake(state.takeId);
 }
 
-// ---------------------------------------------------------------------------
-// Completion
-// ---------------------------------------------------------------------------
-
-function onProcessed(filename: string, takeId: number) {
-  if (state.takeId !== takeId || state.phase !== 'processing') return;
-  processingTimer = clearTimer(processingTimer);
-
-  const latest = getLatest();
-  const shareStatus: ShareStatus = latest?.filename === filename ? latest.shareStatus : 'off';
-  const shareUrl = latest?.filename === filename ? latest.shareUrl ?? null : null;
-
-  patch({
-    phase: 'ready',
-    filename,
-    message: 'Your slow-motion memory is ready.',
-    progress: 100,
-    shareUrl,
-    shareStatus,
-    readyAt: Date.now(),
-  });
-
-  // Remember the take so the output screen's gallery can scroll back to it.
-  addEntry({
-    filename,
-    name: state.guest.name,
-    email: guestEmails.get(takeId) ?? '',
-    style: state.style,
-    createdAt: Date.now(),
-    shareUrl: shareUrl ?? undefined,
-    shareStatus,
-  });
-  // Poster frame for the gallery scroller (fire and forget).
-  void ensureThumb(filename);
-
-  if (shareStatus === 'pending') {
-    watchShare(filename, takeId);
-  } else {
-    void logGuest(filename);
-  }
-
-  // Back to idle after the dwell: the output screen returns to the gallery and
-  // the entry tablet unlocks for the next guest.
-  idleTimer = setTimeout(() => void resetSession(), Math.max(1, config.outputDwellSeconds) * 1000);
+function fail(message: string) {
+  clearTimers();
+  patch({ phase: 'error', error: message });
+  // Clears itself, so an unattended booth never stays stuck on an error.
+  idleTimer = setTimeout(goIdle, Math.max(1, config.errorDwellSeconds) * 1000);
 }
 
-/**
- * Watch the background Supabase upload and push the share URL to the screens the
- * moment it lands, so the output tablet's QR appears without polling.
- */
-function watchShare(filename: string, takeId: number) {
-  const until = Date.now() + SHARE_WATCH_MS;
+// The camera died mid-take (cable pulled, feed dropped).
+bus.onCaptureLost((message) => {
+  if (state.phase === 'recording' && !ending) fail(message);
+});
 
-  const tick = () => {
-    shareTimer = null;
-    const latest = getLatest();
-    if (latest?.filename === filename && latest.shareStatus !== 'pending') {
-      patchEntry(filename, { shareUrl: latest.shareUrl, shareStatus: latest.shareStatus });
-      if (state.takeId === takeId && state.filename === filename) {
-        patch({ shareUrl: latest.shareUrl ?? null, shareStatus: latest.shareStatus });
-      }
-      void logGuest(filename);
-      return;
+// ---------------------------------------------------------------------------
+// Background renders — one at a time, oldest first
+// ---------------------------------------------------------------------------
+
+interface RenderJob {
+  rawPath: string;
+  name: string;
+  email: string;
+  style: StyleId | null;
+}
+
+let queue: Promise<void> = Promise.resolve();
+let queued = 0;
+
+/** Clips captured but not yet finished (for /api/health). */
+export function pendingRenders(): number {
+  return queued;
+}
+
+function enqueueRender(job: RenderJob) {
+  queued += 1;
+  queue = queue
+    .then(() => render(job))
+    .finally(() => {
+      queued -= 1;
+    });
+}
+
+/** Render one clip and put it on the output screen. Never rejects. */
+async function render(job: RenderJob): Promise<void> {
+  try {
+    const { video, upload } = await withTimeout(
+      processPipeline(job.rawPath, job.name, job.style),
+      RENDER_TIMEOUT_MS,
+      'the render took too long',
+    );
+
+    addEntry({
+      filename: video.filename,
+      name: job.name,
+      email: job.email,
+      style: job.style,
+      createdAt: video.createdAt,
+      shareStatus: video.shareStatus,
+    });
+    // Poster frame first, so the clip never joins the gallery without one.
+    await ensureThumb(video.filename);
+
+    latest = newestPlayable();
+    publish();
+
+    // Not awaited: a slow upload must not hold up the next guest's render.
+    if (upload) void settleUpload(video.filename, upload);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[render] ${job.name || 'guest'}: ${message} (raw clip kept: ${job.rawPath})`);
+    notice = `${job.name ? `${job.name}'s` : 'The last'} video couldn't be created. Please record it again.`;
+    publish();
+  }
+}
+
+/** Fill in the QR link once the background cloud upload resolves, log the guest. */
+async function settleUpload(filename: string, upload: Promise<string | null>): Promise<void> {
+  const apply = (shareUrl: string | null) => {
+    patchEntry(filename, {
+      shareUrl: shareUrl ?? undefined,
+      shareStatus: shareUrl ? 'ready' : 'failed',
+    });
+    if (latest?.filename === filename) {
+      latest = newestPlayable();
+      publish();
     }
-    if (Date.now() >= until) {
-      patchEntry(filename, { shareStatus: 'failed' });
-      if (state.takeId === takeId && state.filename === filename) {
-        patch({ shareStatus: 'failed' });
-      }
-      void logGuest(filename);
-      return;
-    }
-    shareTimer = setTimeout(tick, 1500);
   };
 
-  shareTimer = setTimeout(tick, 1500);
+  let timedOut = false;
+  const url = await withTimeout(upload, UPLOAD_TIMEOUT_MS, 'upload timed out').catch(() => {
+    timedOut = true;
+    return null;
+  });
+  apply(url);
+  await logGuest(filename);
+
+  // Slow venue wifi: if it lands after all, the QR still appears.
+  if (timedOut) {
+    const late = await upload.catch(() => null);
+    if (late) apply(late);
+  }
+}
+
+function withTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    work.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 }
 
 /** Insert the guest's details into the Supabase guests table (best-effort). */
@@ -353,58 +386,33 @@ async function logGuest(filename: string) {
   });
 }
 
-function fail(message: string, takeId: number) {
-  if (state.takeId !== takeId) return;
-  clearAllTimers();
-  patch({ phase: 'error', error: message, message });
-  // Clear the error after the dwell so the booth doesn't stay stuck on it.
-  idleTimer = setTimeout(() => void resetSession(), Math.max(1, config.outputDwellSeconds) * 1000);
-}
-
 // ---------------------------------------------------------------------------
 // Reset
 // ---------------------------------------------------------------------------
 
-/**
- * Return the booth to idle. Also the escape hatch for a wedged take: if capture
- * is still running it is stopped and the raw clip discarded (NOT processed).
- */
-export async function resetSession(): Promise<SessionSnapshot> {
-  clearAllTimers();
-
-  if (isRecording()) {
-    try {
-      const { rawPath } = await stopRecording();
-      await fs.promises.unlink(rawPath).catch(() => undefined);
-    } catch {
-      /* already stopped, or never really started */
-    }
+/** Stop capture and throw the raw clip away. */
+async function discardCapture() {
+  if (!isRecording()) return;
+  try {
+    const { rawPath } = await stopRecording();
+    await fs.promises.unlink(rawPath).catch(() => undefined);
+  } catch {
+    /* already stopped, or never really started */
   }
-
-  guestEmails.clear();
-  state = { ...blank(), takeId: takeCounter };
-  publish();
-  return getSession();
 }
 
-// ---------------------------------------------------------------------------
-// Bridge: FFmpeg pipeline status -> session transitions
-// ---------------------------------------------------------------------------
-
-bus.on('status', (event: StatusEvent) => {
-  // Only a take that this module started is of interest; a direct call to the
-  // FFmpeg layer (e.g. a debug script) must not move the booth's state.
-  if (state.phase !== 'processing') return;
-  const takeId = state.takeId;
-
-  if (event.type === 'status') {
-    patch({
-      message: event.message || state.message,
-      progress: typeof event.progress === 'number' ? event.progress : state.progress,
-    });
-  } else if (event.type === 'done' && event.filename) {
-    onProcessed(event.filename, takeId);
-  } else if (event.type === 'error') {
-    fail(event.message || 'Something went wrong while processing.', takeId);
+/**
+ * Return the booth to idle. Also the escape hatch for a wedged take: if capture
+ * is still running it is stopped and the raw clip discarded. Clips already
+ * queued for rendering are left alone.
+ */
+export async function resetSession(): Promise<SessionSnapshot> {
+  if (ending) {
+    await ending; // the take had already finished — keep it
+  } else {
+    clearTimers();
+    await discardCapture();
   }
-});
+  goIdle();
+  return getSession();
+}

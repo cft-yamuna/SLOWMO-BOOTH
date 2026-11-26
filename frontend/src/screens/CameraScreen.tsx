@@ -11,11 +11,13 @@ import { recordingElapsed, useTick, type SessionView } from '../hooks/useSession
  * HDMI capture card.
  *
  * Everything this screen shows comes from the session snapshot:
- *   idle       live preview + "waiting for the next guest"
+ *   idle       live preview + "waiting for the next guest" (the default screen)
  *   arming     preview released so FFmpeg can take the device
  *   recording  3-2-1 on the backend's recording clock, then the style's cues
- *   processing render progress
- *   ready/err  a short card, then back to the preview when the booth goes idle
+ *   error      a short card, then back to the preview
+ *
+ * The moment recording stops it is back on the default screen — the render runs
+ * in the background and nothing here waits for it.
  *
  * The preview is dropped the instant the booth leaves idle, because the capture
  * device can only be held by one process at a time.
@@ -28,14 +30,14 @@ export default function CameraScreen({ view }: { view: SessionView }) {
   const [previewSrc, setPreviewSrc] = useState('');
   const [previewError, setPreviewError] = useState(false);
   // False until the FIRST real frame loads. The backend drops the capture card's
-  // leading color-bar frames, so this stays false (showing "Connecting…") until
-  // the genuine feed arrives — no color-bar flash, no black gap.
+  // leading color-bar frames, so this stays false (showing the branded still)
+  // until the genuine feed arrives — no color-bar flash, no black gap.
   const [previewLoaded, setPreviewLoaded] = useState(false);
-  const retriesRef = useRef(0);
   const retryTimerRef = useRef<number | null>(null);
 
-  const now = useTick(phase === 'recording' ? 50 : 500, true);
-  const elapsed = recordingElapsed(session, offset, now);
+  const now = useTick(50, phase === 'recording');
+  // Clamped: the take ends a beat after its last second, while FFmpeg closes the file.
+  const elapsed = Math.min(recordingElapsed(session, offset, now), session?.recordSeconds ?? 0);
 
   // Open the preview whenever the booth is idle; drop it (which closes the HTTP
   // stream and frees the device) as soon as a take starts.
@@ -46,7 +48,6 @@ export default function CameraScreen({ view }: { view: SessionView }) {
     }
 
     if (showPreview) {
-      retriesRef.current = 0;
       setPreviewError(false);
       setPreviewSrc(api.previewUrl());
     } else {
@@ -67,10 +68,10 @@ export default function CameraScreen({ view }: { view: SessionView }) {
     [],
   );
 
-  /** Reconnect the preview if the device wasn't ready yet (e.g. just released). */
+  /** Reconnect the preview if the device wasn't ready yet (e.g. just released).
+   *  Never gives up: the camera may be switched off for a battery change. */
   function retryPreview() {
-    if (!showPreview || retriesRef.current >= 30) return;
-    retriesRef.current += 1;
+    if (!showPreview) return;
     if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
     retryTimerRef.current = window.setTimeout(() => {
       retryTimerRef.current = null;
@@ -104,29 +105,26 @@ export default function CameraScreen({ view }: { view: SessionView }) {
             onLoad={() => {
               setPreviewError(false);
               setPreviewLoaded(true);
-              retriesRef.current = 0;
             }}
             className="h-full w-full object-cover"
           />
         )}
 
-        {/* Preview connecting / unavailable. Stays up until the first real frame
-            loads (color-bar frames are dropped by the backend), so there's no
-            bar flash and no black gap during the HDMI re-lock. */}
+        {/* Until the first real frame loads (color-bar frames are dropped by the
+            backend), a calm branded still — no spinner, no bar flash, no black gap. */}
         {showPreview && (!previewSrc || !previewLoaded || previewError) && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-white/50">
-            <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-white/20 border-t-gold" />
-            <span className="text-sm">
-              {previewError ? 'Waiting for camera signal…' : 'Connecting to camera…'}
-            </span>
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-b from-[#12121c] to-black text-center">
+            <h1 className="heading-serif text-5xl">
+              <span className="shimmer-text">SlowMo Booth</span>
+            </h1>
+            {previewError && <span className="text-sm text-white/40">No camera signal</span>}
           </div>
         )}
 
         {/* --- Arming: the preview has just let go of the device --- */}
         {phase === 'arming' && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-5 bg-gradient-to-b from-[#1a0b0b] to-black text-center">
-            <div className="h-14 w-14 animate-slow-spin rounded-full border-2 border-white/15 border-t-gold" />
-            <p className="heading-serif text-3xl text-white/90">Get into position…</p>
+            <p className="heading-serif text-4xl text-white/90">Get into position…</p>
           </div>
         )}
 
@@ -157,40 +155,6 @@ export default function CameraScreen({ view }: { view: SessionView }) {
             <div className="absolute inset-x-10 bottom-24 h-1.5 overflow-hidden rounded-full bg-white/10">
               <div className="h-full rounded-full bg-gold" style={{ width: `${takeProgress}%` }} />
             </div>
-          </div>
-        )}
-
-        {/* --- Processing --- */}
-        {phase === 'processing' && session && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#0f0f1a] to-black px-10 text-center">
-            <div className="relative mb-10 h-28 w-28">
-              <div className="absolute inset-0 rounded-full border-4 border-white/10" />
-              <div className="absolute inset-0 animate-slow-spin rounded-full border-4 border-transparent border-t-gold border-r-gold/40" />
-              <div className="absolute inset-0 flex items-center justify-center text-3xl">🎞️</div>
-            </div>
-            <h2 className="heading-serif text-3xl leading-snug">
-              Creating your cinematic slow-motion…
-            </h2>
-            <p className="mt-4 h-6 text-gold-light">{session.message}</p>
-            <div className="mt-8 h-2 w-64 overflow-hidden rounded-full bg-white/10">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-gold to-gold-light transition-all duration-500"
-                style={{ width: `${Math.max(5, Math.min(100, session.progress))}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* --- Ready --- */}
-        {phase === 'ready' && session && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-gradient-to-b from-[#12121c] to-black px-10 text-center">
-            <span className="text-5xl">✨</span>
-            <h2 className="heading-serif text-4xl">
-              {session.guest.name ? `Nice one, ${session.guest.name}!` : 'Nice one!'}
-            </h2>
-            <p className="text-lg text-white/60">
-              Your video is ready on the screen by the exit — scan the QR code there.
-            </p>
           </div>
         )}
 

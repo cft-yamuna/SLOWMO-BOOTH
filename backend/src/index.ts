@@ -12,6 +12,7 @@ import { config } from './config.js';
 import { router } from './routes.js';
 import { bus, type StatusEvent } from './bus.js';
 import { getSession } from './session.js';
+import { usableCodec } from './ffmpeg.js';
 
 const app = express();
 app.use(cors());
@@ -46,6 +47,10 @@ function broadcast(payload: unknown) {
 bus.on('status', (event: StatusEvent) => broadcast(event));
 // The snapshot the three screens actually drive themselves from.
 bus.on('session', (session: unknown) => broadcast({ type: 'session', session }));
+
+// Probe the encoders now rather than stalling the first take.
+usableCodec(config.recordVcodec);
+usableCodec(config.outputVcodec);
 
 server.listen(config.port, () => {
   console.log(`\n  🎬  SlowMo Booth backend`);

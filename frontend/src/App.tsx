@@ -11,8 +11,8 @@ import type { Role } from './types';
  * The booth is one app running on three screens at once:
  *
  *   ?role=entry    tablet at the queue   name + email + style + Start
- *   ?role=camera   laptop at the camera  live preview, countdown, cues, progress
- *   ?role=output   tablet at the exit    finished video + QR + past takes
+ *   ?role=camera   laptop at the camera  live preview, countdown, cues
+ *   ?role=output   tablet at the exit    latest video + QR + past takes
  *
  * There is no client-side state machine any more. The backend owns the take from
  * the Start tap through to the finished file (see backend/src/session.ts) and

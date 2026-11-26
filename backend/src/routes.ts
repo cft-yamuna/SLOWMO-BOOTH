@@ -29,7 +29,7 @@ import {
 } from './ffmpeg.js';
 import { triggerRobot } from './osc.js';
 import { isStyleId, oscAddressFor, publicStyles } from './styles.js';
-import { endTakeEarly, getSession, resetSession, startSession } from './session.js';
+import { endTakeEarly, getSession, pendingRenders, resetSession, startSession } from './session.js';
 import { ensureThumb, listPublic } from './gallery.js';
 
 export const router = Router();
@@ -48,6 +48,7 @@ router.get('/health', (_req, res) => {
     ok: true,
     recording: isRecording(),
     phase: getSession().phase,
+    pendingRenders: pendingRenders(),
     capture: {
       inputFormat: config.captureInputFormat,
       device: config.captureDevice,
@@ -107,7 +108,7 @@ router.post('/session/start', async (req: Request, res: Response) => {
     const session = await startSession({ name, email, style: rawStyle ?? null });
     res.json({ ok: true, session });
   } catch (err) {
-    // 409 when another guest is mid-take, so the tablet can say "please wait"
+    // 409 when another guest is being recorded, so the tablet can say "please wait"
     // rather than showing a scary failure.
     const busy = (err as { code?: string })?.code === 'BUSY';
     const message = err instanceof Error ? err.message : 'Failed to start the booth.';

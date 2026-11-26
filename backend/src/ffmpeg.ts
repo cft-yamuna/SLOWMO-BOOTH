@@ -8,8 +8,9 @@
  *     Google-Photos / iPhone style partial slow-motion effect is applied to
  *     ONLY the middle section of the clip.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from './config.js';
@@ -23,6 +24,11 @@ import { renderStyle } from './timeline.js';
 // Paths & small helpers
 // ---------------------------------------------------------------------------
 
+/** Renders are written here and only moved to videos/ once complete, so a
+ *  half-written or failed file can never show up in the gallery. */
+function renderDir() {
+  return path.join(config.tmpDir, 'render');
+}
 export function rawDir() {
   return path.join(config.tmpDir, 'raw');
 }
@@ -31,7 +37,7 @@ export function videosDir() {
 }
 
 function ensureDirs() {
-  for (const d of [config.tmpDir, rawDir(), videosDir()]) {
+  for (const d of [config.tmpDir, rawDir(), videosDir(), renderDir()]) {
     fs.mkdirSync(d, { recursive: true });
   }
 }
@@ -59,13 +65,50 @@ export function stamp(): string {
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Renders run in the background while the next guest is being recorded, so they
+ * yield the CPU to the capture process (which must stay real-time).
+ */
+function lowPriority(proc: ChildProcess): void {
+  try {
+    if (proc.pid) os.setPriority(proc.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+  } catch {
+    /* best effort */
+  }
+}
+
+const usableCodecs = new Map<string, string>();
+
+/**
+ * The configured codec, or libx264 if this machine can't run it. A GPU encoder
+ * on a PC without the NVIDIA driver fails at the very end of every render, after
+ * all the slow work — so it's probed once (at startup) instead.
+ */
+export function usableCodec(codec: string): string {
+  if (!/nvenc/.test(codec)) return codec;
+  let usable = usableCodecs.get(codec);
+  if (!usable) {
+    const probe = spawnSync(
+      config.ffmpegPath,
+      ['-v', 'error', '-f', 'lavfi', '-i', 'color=black:s=256x256:d=0.1', '-c:v', codec, '-f', 'null', '-'],
+      { timeout: 10_000, stdio: 'ignore' },
+    );
+    usable = probe.status === 0 ? codec : 'libx264';
+    if (usable !== codec) {
+      console.warn(`[ffmpeg] ${codec} is not available on this PC — using libx264 (CPU) instead.`);
+    }
+    usableCodecs.set(codec, usable);
+  }
+  return usable;
+}
+
+/**
  * Build the video-encode args for a stage, honoring the configured codec.
  *  - libx264      -> quality via CRF + preset (CPU).
  *  - h264/hevc_nvenc -> quality via CQ + nvenc preset (NVIDIA GPU): far faster,
  *    and offloads the CPU so the optical-flow pass runs unimpeded.
  */
 export function videoEncodeArgs(role: 'record' | 'output'): string[] {
-  const codec = role === 'record' ? config.recordVcodec : config.outputVcodec;
+  const codec = usableCodec(role === 'record' ? config.recordVcodec : config.outputVcodec);
 
   if (/nvenc/.test(codec)) {
     const cq = role === 'record' ? config.recordCq : config.outputCq;
@@ -396,7 +439,7 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
     if (state.proc === proc && state.active && !state.stopping) {
       console.error('[ffmpeg record] capture process exited unexpectedly.', stderr.split('\n').slice(-3).join(' ').trim());
       resetRecording();
-      bus.status({ type: 'error', message: 'The camera feed dropped during recording. Please try again.' });
+      bus.captureLost('The camera feed dropped during recording. Please try again.');
     }
   });
 }
@@ -689,6 +732,7 @@ function runProcessing(
     if (config.verboseFfmpeg) console.log('[ffmpeg process]', config.ffmpegPath, args.join(' '));
 
     const proc = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    lowPriority(proc);
 
     let stderr = '';
     proc.stderr.on('data', (d) => {
@@ -792,6 +836,7 @@ export function runFfmpegSimple(args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     if (config.verboseFfmpeg) console.log('[ffmpeg]', config.ffmpegPath, args.join(' '));
     const proc = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    lowPriority(proc);
     let err = '';
     proc.stderr.on('data', (d) => {
       err += d.toString();
@@ -824,6 +869,7 @@ export function runRife(inDir: string, outDir: string, targetFrames: number): Pr
     if (config.verboseFfmpeg) console.log('[rife]', config.rifeBin, args.join(' '));
 
     const proc = spawn(config.rifeBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    lowPriority(proc);
     let err = '';
     proc.stderr.on('data', (d) => {
       err += d.toString();
@@ -978,8 +1024,7 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
 
 // ---------------------------------------------------------------------------
 // Full pipeline: probe -> build filter -> process -> announce. Emits status
-// updates over the bus the whole way through. Never throws to the caller —
-// errors are reported to clients over the bus instead.
+// updates over the bus the whole way through, and rejects if the render fails.
 // ---------------------------------------------------------------------------
 
 export interface ProcessedVideo {
@@ -989,11 +1034,11 @@ export interface ProcessedVideo {
   /** Public Supabase video URL, when cloud sharing is enabled and the upload
    *  has finished. */
   shareUrl?: string;
-  /** Cloud-share lifecycle, polled by the Output screen:
-   *   'off'     - Supabase not configured; use the local link.
-   *   'pending' - upload in progress; show "Generating QR…".
+  /** Cloud-share lifecycle:
+   *   'off'     - Supabase not configured.
+   *   'pending' - upload in progress; the QR appears when it lands.
    *   'ready'   - shareUrl is set; show the cloud QR.
-   *   'failed'  - upload failed; fall back to the local link. */
+   *   'failed'  - upload failed. */
   shareStatus: 'off' | 'pending' | 'ready' | 'failed';
 }
 
@@ -1003,12 +1048,11 @@ export function getLatest(): ProcessedVideo | null {
 }
 
 /**
- * Background Supabase upload. Runs AFTER the Output screen is already shown, then
- * patches `latest` with the result so the screen's poll can reveal the QR (or
- * fall back to the local link on failure). Only patches if `latest` is still the
- * same video (a newer recording may have superseded it).
+ * Background Supabase upload. Resolves to the public URL (null on failure) so
+ * each take can settle its own QR even when a newer take has already finished,
+ * and patches `latest` if it is still the same video.
  */
-async function uploadToCloud(outPath: string, name: string, outName: string): Promise<void> {
+async function uploadToCloud(outPath: string, name: string, outName: string): Promise<string | null> {
   const published = await publishToSupabase(outPath, name, outName);
   if (latest && latest.filename === outName) {
     latest = {
@@ -1017,12 +1061,25 @@ async function uploadToCloud(outPath: string, name: string, outName: string): Pr
       shareStatus: published?.shareUrl ? 'ready' : 'failed',
     };
   }
+  return published?.shareUrl ?? null;
 }
 
-export async function processPipeline(rawPath: string, name: string, style: StyleId | null = null): Promise<void> {
+export interface PipelineResult {
+  video: ProcessedVideo;
+  /** The cloud upload in flight, or null when cloud sharing is off. */
+  upload: Promise<string | null> | null;
+}
+
+export async function processPipeline(
+  rawPath: string,
+  name: string,
+  style: StyleId | null = null,
+): Promise<PipelineResult> {
   const safe = sanitizeName(name) || 'guest';
   const outName = `${safe}_${stamp()}.mp4`;
-  const outPath = path.join(videosDir(), outName);
+  const finalPath = path.join(videosDir(), outName);
+  const outPath = path.join(renderDir(), outName);
+  ensureDirs();
 
   try {
     bus.status({ type: 'status', message: 'Finalizing recording...', progress: 5 });
@@ -1065,15 +1122,16 @@ export async function processPipeline(rawPath: string, name: string, style: Styl
 
     bus.status({ type: 'status', message: 'Preparing your masterpiece...', progress: 98 });
 
-    // Mark the video ready and show the Output screen IMMEDIATELY. The Supabase
-    // upload runs in the background afterwards so it never delays the loading
-    // screen; the Output screen polls /video/latest and shows the QR once it's up.
-    latest = {
+    // Publish the finished file, then let the cloud upload run in the background
+    // so it never delays the clip appearing on the output screen.
+    await fs.promises.rename(outPath, finalPath);
+    const video: ProcessedVideo = {
       filename: outName,
       name,
       createdAt: Date.now(),
       shareStatus: supabaseEnabled() ? 'pending' : 'off',
     };
+    latest = video;
 
     bus.status({
       type: 'done',
@@ -1083,18 +1141,21 @@ export async function processPipeline(rawPath: string, name: string, style: Styl
       name,
     });
 
-    // Fire-and-forget cloud upload — updates `latest` when it finishes/fails.
-    if (supabaseEnabled()) {
-      void uploadToCloud(outPath, name, outName);
-    }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Processing failed unexpectedly.';
-    bus.status({ type: 'error', message });
-  } finally {
-    // Clean up the raw capture regardless of outcome (unless KEEP_RAW is set).
+    // The raw capture is only deleted once its video exists — after a failed
+    // render it's the guest's only copy.
     if (!config.keepRaw) {
       fs.promises.unlink(rawPath).catch(() => undefined);
     }
+
+    return {
+      video,
+      upload: supabaseEnabled() ? uploadToCloud(finalPath, name, outName) : null,
+    };
+  } catch (err) {
+    fs.promises.unlink(outPath).catch(() => undefined);
+    const message = err instanceof Error ? err.message : 'Processing failed unexpectedly.';
+    bus.status({ type: 'error', message });
+    throw err;
   }
 }
 

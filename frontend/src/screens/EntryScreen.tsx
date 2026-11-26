@@ -8,11 +8,12 @@ import type { StyleId, StyleInfo } from '../types';
  *
  * The only screen a guest touches: name, email, motion style, Start. Tapping
  * Start hands everything to the backend, which then runs the whole take; this
- * screen switches to a live status panel so the queue can see what's happening,
- * and unlocks itself for the next guest when the booth returns to idle.
+ * screen shows the countdown while the camera is rolling and goes straight back
+ * to a fresh registration the moment recording stops. The render happens in the
+ * background and is never waited for here.
  *
- * The form is deliberately locked while a take is running — two guests starting
- * at once would fight over a single camera.
+ * The form is deliberately locked while the camera is rolling — two guests
+ * starting at once would fight over it.
  */
 export default function EntryScreen({ view }: { view: SessionView }) {
   const { session, connected } = view;
@@ -50,10 +51,18 @@ export default function EntryScreen({ view }: { view: SessionView }) {
   }, [stylesAttempt]);
 
   // Clear the form once the booth goes back to idle, so the next guest starts
-  // from a blank slate without anyone having to tidy up.
+  // from a blank slate without anyone having to tidy up. The exception is
+  // "Try again" after an error: the same guest is still here, so keep their details.
   const prevBusy = useRef(false);
+  const keepForm = useRef(false);
   useEffect(() => {
     if (prevBusy.current && !busy) {
+      if (keepForm.current) {
+        keepForm.current = false;
+        setSubmitError(null);
+        prevBusy.current = busy;
+        return;
+      }
       setName('');
       setEmail('');
       setTouched(false);
@@ -78,8 +87,8 @@ export default function EntryScreen({ view }: { view: SessionView }) {
     setSubmitError(null);
     try {
       await api.startSession({ name: trimmedName, email: trimmedEmail, style: styleId });
-      // The session broadcast flips this screen to the status panel; nothing
-      // else to do here.
+      // The session broadcast flips this screen to the countdown, then back to a
+      // blank form; nothing else to do here.
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Could not start the booth.');
     } finally {
@@ -88,7 +97,7 @@ export default function EntryScreen({ view }: { view: SessionView }) {
   }
 
   if (busy && session) {
-    return <LiveStatus view={view} />;
+    return <LiveStatus view={view} onRetry={() => (keepForm.current = true)} />;
   }
 
   return (
@@ -113,6 +122,12 @@ export default function EntryScreen({ view }: { view: SessionView }) {
             </p>
           )}
 
+          {session?.notice && (
+            <p className="mt-6 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-5 py-3 text-center text-sm text-amber-200">
+              {session.notice}
+            </p>
+          )}
+
           {/* --- Guest details --- */}
           <div className="mt-8 grid gap-4 sm:grid-cols-2">
             <label className="flex flex-col gap-2">
@@ -123,7 +138,7 @@ export default function EntryScreen({ view }: { view: SessionView }) {
                 onBlur={() => setTouched(true)}
                 placeholder="Ayesha"
                 maxLength={60}
-                autoComplete="name"
+                autoComplete="off"
                 enterKeyHint="next"
                 className="w-full rounded-2xl border border-white/15 bg-white/5 px-5 py-4 text-lg text-white placeholder:text-white/25 outline-none transition focus:border-gold/60 focus:bg-white/10"
               />
@@ -138,7 +153,7 @@ export default function EntryScreen({ view }: { view: SessionView }) {
                 placeholder="you@example.com"
                 type="email"
                 inputMode="email"
-                autoComplete="email"
+                autoComplete="off" // shared tablet: never suggest the last guest's address
                 autoCapitalize="off"
                 autoCorrect="off"
                 spellCheck={false}
@@ -170,10 +185,6 @@ export default function EntryScreen({ view }: { view: SessionView }) {
                   Try again
                 </button>
               </div>
-            )}
-
-            {!styles && !stylesError && (
-              <div className="mt-6 h-8 w-8 animate-slow-spin rounded-full border-2 border-white/20 border-t-gold" />
             )}
 
             {styles && (
@@ -222,8 +233,8 @@ export default function EntryScreen({ view }: { view: SessionView }) {
           )}
 
           <button type="submit" disabled={!canStart} className="btn-primary mt-8 w-full">
-            {submitting ? 'Starting…' : 'Start Experience'}
-            {!submitting && <span aria-hidden>→</span>}
+            Start Experience
+            <span aria-hidden>→</span>
           </button>
 
           <p className="mt-4 text-center text-xs text-white/35">
@@ -236,15 +247,13 @@ export default function EntryScreen({ view }: { view: SessionView }) {
 }
 
 /**
- * What the entry tablet shows while a take is running — the same information the
- * guest is seeing on the camera screen, so the queue knows how long is left.
+ * What the entry tablet shows while the camera is rolling — the same countdown
+ * the guest is seeing on the camera screen — or why a take couldn't start.
  */
-function LiveStatus({ view }: { view: SessionView }) {
+function LiveStatus({ view, onRetry }: { view: SessionView; onRetry: () => void }) {
   const { session, offset } = view;
   const phase = session?.phase ?? 'idle';
-  const ticking = phase === 'recording' || phase === 'ready';
-  const now = useTick(ticking ? 100 : 500, true);
-  const [resetting, setResetting] = useState(false);
+  const now = useTick(100, phase === 'recording');
 
   if (!session) return null;
 
@@ -253,35 +262,21 @@ function LiveStatus({ view }: { view: SessionView }) {
   const countdownNum = Math.max(1, Math.ceil(session.countdown - elapsed));
   const takeLeft = Math.max(0, session.recordSeconds - elapsed);
 
-  // Seconds until the booth frees itself (so the next guest isn't left guessing).
-  const dwellLeft =
-    session.readyAt && (phase === 'ready' || phase === 'error')
-      ? Math.max(0, session.dwellSeconds - (now - offset - session.readyAt) / 1000)
-      : null;
-
-  async function next() {
-    setResetting(true);
-    try {
-      await api.resetSession();
-    } catch {
-      /* the dwell timer will free the booth anyway */
-    } finally {
-      setResetting(false);
-    }
+  function retry() {
+    onRetry();
+    api.resetSession().catch(() => {
+      /* the error clears itself shortly anyway */
+    });
   }
 
   const headline =
-    phase === 'arming'
-      ? 'Get ready…'
-      : phase === 'recording'
-        ? inCountdown
+    phase === 'error'
+      ? 'Something went wrong'
+      : phase === 'recording' && !inCountdown
+        ? 'Recording!'
+        : phase === 'recording'
           ? 'Starting in…'
-          : 'Recording!'
-        : phase === 'processing'
-          ? 'Creating your slow-motion…'
-          : phase === 'ready'
-            ? 'All done!'
-            : 'Something went wrong';
+          : 'Get ready…';
 
   return (
     <div className="flex h-full w-full items-center justify-center px-6">
@@ -291,14 +286,8 @@ function LiveStatus({ view }: { view: SessionView }) {
         </p>
         <h2 className="heading-serif mt-3 text-4xl">{headline}</h2>
 
-        {session.guest.name && (
-          <p className="mt-2 text-white/55">
-            {phase === 'ready' ? 'Thank you, ' : ''}
-            <span className="text-white/80">{session.guest.name}</span>
-          </p>
-        )}
+        {session.guest.name && <p className="mt-2 text-white/80">{session.guest.name}</p>}
 
-        {/* Countdown / remaining take time */}
         {phase === 'recording' && (
           <>
             <p className="heading-serif mt-6 text-7xl tabular-nums text-gold-light">
@@ -310,45 +299,14 @@ function LiveStatus({ view }: { view: SessionView }) {
           </>
         )}
 
-        {phase === 'arming' && (
-          <div className="mx-auto mt-8 h-12 w-12 animate-slow-spin rounded-full border-2 border-white/15 border-t-gold" />
-        )}
-
-        {/* Render progress */}
-        {phase === 'processing' && (
-          <>
-            <div className="mx-auto mt-8 h-2 w-full max-w-xs overflow-hidden rounded-full bg-white/10">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-gold to-gold-light transition-all duration-500"
-                style={{ width: `${Math.max(5, Math.min(100, session.progress))}%` }}
-              />
-            </div>
-            <p className="mt-3 text-sm text-gold-light/80">{session.message}</p>
-          </>
-        )}
-
-        {phase === 'ready' && (
-          <p className="mt-6 text-lg text-white/70">
-            Your video is on the screen by the exit — scan the QR code to take it home.
-          </p>
-        )}
-
         {phase === 'error' && (
-          <p className="mt-6 rounded-2xl bg-red-950/70 px-5 py-3 text-sm text-red-200">
-            {session.error ?? 'Please try again.'}
-          </p>
-        )}
-
-        {(phase === 'ready' || phase === 'error') && (
           <>
-            <button onClick={next} disabled={resetting} className="btn-primary mt-8 w-full">
-              {resetting ? 'One moment…' : 'Next guest'}
+            <p className="mt-6 rounded-2xl bg-red-950/70 px-5 py-3 text-sm text-red-200">
+              {session.error ?? 'Please try again.'}
+            </p>
+            <button onClick={retry} className="btn-primary mt-8 w-full">
+              Try again
             </button>
-            {dwellLeft !== null && (
-              <p className="mt-3 text-xs text-white/30">
-                Ready for the next guest automatically in {Math.ceil(dwellLeft)}s
-              </p>
-            )}
           </>
         )}
       </div>

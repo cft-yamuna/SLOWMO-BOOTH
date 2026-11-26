@@ -28,6 +28,8 @@ export interface SessionView {
 
 /** Ignore sub-second disagreement: re-rendering for clock jitter is pointless. */
 const OFFSET_EPSILON_MS = 400;
+/** How far back a snapshot can be stamped and still count as merely late. */
+const STALE_WINDOW_MS = 10_000;
 
 export function useSession(): SessionView {
   const [session, setSession] = useState<SessionSnapshot | null>(null);
@@ -49,8 +51,13 @@ export function useSession(): SessionView {
       }
     }
     // Snapshots can arrive out of order after a reconnect (an HTTP fetch racing
-    // the socket). takeId only ever grows, so never go backwards to an older take.
-    setSession((prev) => (prev && snapshot.takeId < prev.takeId ? prev : snapshot));
+    // the socket), so drop a late one. Judged by its stamp rather than takeId:
+    // takeId restarts with the backend, and a screen must not ignore the booth
+    // because of that. A big step back means the server's clock was corrected.
+    setSession((prev) => {
+      const behind = prev ? prev.serverNow - snapshot.serverNow : 0;
+      return behind > 0 && behind < STALE_WINDOW_MS ? prev : snapshot;
+    });
   }, []);
 
   const refresh = useCallback(() => {
@@ -155,8 +162,8 @@ export function useSession(): SessionView {
 }
 
 /**
- * Re-renders on an interval — for anything that counts (the recording clock, the
- * dwell countdown). Returns `Date.now()`, so callers subtract the clock offset
+ * Re-renders on an interval — for anything that counts (the recording clock).
+ * Returns `Date.now()`, so callers subtract the clock offset
  * themselves to work on the backend's timeline.
  */
 export function useTick(intervalMs = 100, active = true): number {

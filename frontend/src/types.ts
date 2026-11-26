@@ -14,8 +14,9 @@ export interface StyleInfo {
 /** Which of the booth's three screens this device is. See roles.ts. */
 export type Role = 'entry' | 'camera' | 'output';
 
-/** Lifecycle of a take, owned by the backend (see backend/src/session.ts). */
-export type SessionPhase = 'idle' | 'arming' | 'recording' | 'processing' | 'ready' | 'error';
+/** Lifecycle of a take, owned by the backend (see backend/src/session.ts). Renders
+ *  happen in the background and are deliberately not a phase. */
+export type SessionPhase = 'idle' | 'arming' | 'recording' | 'error';
 
 export type ShareStatus = 'off' | 'pending' | 'ready' | 'failed';
 
@@ -24,7 +25,7 @@ export type ShareStatus = 'off' | 'pending' | 'ready' | 'failed';
  * All three screens are a pure function of this snapshot, which is what keeps
  * the entry tablet, the camera laptop and the output tablet in agreement.
  *
- * `startedAt`, `readyAt` and `serverNow` are all on the BACKEND's clock — see
+ * `startedAt` and `serverNow` are both on the BACKEND's clock — see
  * useSession's clock-offset handling before doing arithmetic with them.
  */
 export interface SessionSnapshot {
@@ -37,14 +38,11 @@ export interface SessionSnapshot {
   recordSeconds: number;
   cues: Array<{ at: number; text: string }>;
   startedAt: number | null;
-  message: string;
-  progress: number;
-  filename: string | null;
-  shareUrl: string | null;
-  shareStatus: ShareStatus;
   error: string | null;
-  dwellSeconds: number;
-  readyAt: number | null;
+  /** A clip that failed to render; shown on the entry tablet until the next take. */
+  notice: string | null;
+  /** The newest finished clip; stays until a newer one replaces it. */
+  latest: GalleryItem | null;
   serverNow: number;
 }
 

@@ -20,8 +20,8 @@ The booth runs across **three screens at once**, all served by the same build:
 | Screen | Where | URL | What it does |
 | --- | --- | --- | --- |
 | **Entry** | Tablet at the queue | `/?role=entry` | Name, email, motion style, **Start** |
-| **Camera** | Laptop at the camera | `/?role=camera` | Live preview, 3-2-1, pose cues, progress — *display only* |
-| **Output** | Tablet at the exit | `/?role=output` | Finished video + QR, past takes scrolling by |
+| **Camera** | Laptop at the camera | `/?role=camera` | Live preview, 3-2-1, pose cues — *display only* |
+| **Output** | Tablet at the exit | `/?role=output` | Latest video + QR, past takes scrolling by |
 
 Open the plain URL on a device once and it will ask which screen it is; the
 choice is remembered. See *The three screens* below.
@@ -50,7 +50,8 @@ choice is remembered. See *The three screens* below.
 - **Partial** slow motion: only the middle ~2s is slowed to 2×; the rest stays
   normal speed, merged seamlessly. (Configurable.)
 - Always outputs **portrait 1080×1920** H.264 MP4, intelligently centre-cropped.
-- Real-time processing status via **WebSocket**.
+- **No waiting screens** — clips render in a background queue, so the next guest can
+  start as soon as the camera stops.
 - Output screen with an autoplaying looping preview and a **QR code** pointing
   at the guest's clip in the cloud.
 - Friendly error handling for missing devices, FFmpeg failures, empty clips, etc.
@@ -94,7 +95,7 @@ Slowmo-booth/
         └── screens/
             ├── RolePicker.tsx     # first run: which screen is this?
             ├── EntryScreen.tsx    # 1. name + email + style + Start
-            ├── CameraScreen.tsx   # 2. preview, countdown, cues, progress
+            ├── CameraScreen.tsx   # 2. preview, countdown, cues
             └── OutputScreen.tsx   # 3. video + QR + scrolling gallery
 ```
 
@@ -255,15 +256,21 @@ different `?role=`.
    recording clock — snapshots carry `startedAt` and `serverNow`, and each screen
    corrects for its own clock drift, so three devices stay frame-accurate.
 4. At the end of the countdown the backend fires the style's robot sequence over
-   OSC; at the style's length it stops capture by itself and renders.
-5. When the clip is ready the output tablet shows it with its QR code, the guest
-   is logged, and after `OUTPUT_DWELL_SECONDS` the booth returns to idle: the
-   output screen goes back to the gallery and the entry tablet unlocks.
+   OSC; at the style's length it stops capture by itself.
+5. The moment capture stops, the entry tablet is back on a blank registration form
+   and the camera screen is back on its preview. Nothing waits for the render: it
+   runs in a background queue, one clip at a time, at lower CPU priority than capture.
+6. When the clip is done it replaces the previous one on the output tablet, its QR
+   fades in once the upload lands, and the guest is logged. It stays there until a
+   newer clip replaces it (a gallery clip someone taps plays for a minute, then the
+   latest returns).
 
-The entry tablet is locked while a take runs (two guests can't fight over one
-camera) and shows live progress instead. **Next guest** on that tablet frees the
-booth immediately — it is also the escape hatch if a take ever gets stuck, since
-it stops capture and discards the clip.
+The entry tablet is locked only while the camera is rolling (two guests can't fight
+over one camera). If a background render fails, a note appears on the entry tablet
+and the raw capture is kept in `tmp/raw`. Restarting the backend drops renders still
+in the queue, so let `pendingRenders` in `/api/health` reach 0 first.
+`POST /api/session/reset` is the escape hatch for a stuck take: it stops capture and
+discards that clip, leaving queued renders alone.
 
 The camera screen is **display only** by design: with Start on another device, a
 browser timer on a third screen can't be responsible for stopping the camera — a
@@ -292,7 +299,7 @@ tablet going to sleep would leave FFmpeg recording forever.
 | `RIFE_GPU_ID`          | RIFE device: blank=auto, `-1`=CPU, `0`/`1`=GPU       | *(blank)*          |
 | `TMP_DIR`              | Where raw + final videos are stored                  | `tmp`              |
 | `VERBOSE_FFMPEG`       | `true` to log full FFmpeg commands                   | `false`            |
-| `OUTPUT_DWELL_SECONDS` | How long a finished clip stays on the output screen before the booth frees itself | `60` |
+| `ERROR_DWELL_SECONDS`  | How long a capture error stays on screen before the booth frees itself | `10` |
 | `ARM_DELAY_MS`         | Pause between Start and opening the capture device, so the camera screen can release the preview. Raise it if recording sometimes fails with "device busy" | `400` |
 | `GALLERY_LIMIT`        | Most recent takes kept in the output gallery         | `200`              |
 | `SUPABASE_GUESTS_TABLE`| Table that guest details are inserted into           | `guests`           |
@@ -358,12 +365,12 @@ WebSocket messages:
 
 - `{ type: 'session', session: { ... } }` — the snapshot the three screens render.
   Sent on connect and after every transition. `phase` is one of `idle`, `arming`,
-  `recording`, `processing`, `ready`, `error`.
+  `recording`, `error`; `latest` is the clip on the output screen.
 - `{ type: 'status'|'done'|'error', message, progress?, filename? }` — raw pipeline
   progress, kept for debugging.
 
-`POST /api/session/start` answers **409** when another guest's take is still
-running, and **400** on a missing name or malformed email.
+`POST /api/session/start` answers **409** while another guest is being
+recorded, and **400** on a missing name or malformed email.
 
 ---
 
@@ -479,7 +486,7 @@ Other styles remain available: `blend` (soft motion blur, CPU, fast), `optical`
 
 ## 📦 Notes
 
-- Raw captures are deleted automatically after processing. Final videos remain in
+- Raw captures are deleted automatically after a successful render. Final videos remain in
   `backend/tmp/videos/`.
 - For a permanent install, run the backend with a process manager (e.g. `pm2`)
   and serve the built frontend behind it.

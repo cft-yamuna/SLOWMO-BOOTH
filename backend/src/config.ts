@@ -179,10 +179,8 @@ export const config = {
   // the exclusive device is free. Raise it if recording occasionally fails to
   // start with a "device busy" error.
   armDelayMs: Number(process.env.ARM_DELAY_MS ?? 400),
-  // How long the finished video stays on the output screen (and the entry
-  // tablet stays locked) before the booth returns to idle and the output screen
-  // goes back to the auto-scrolling gallery.
-  outputDwellSeconds: Number(process.env.OUTPUT_DWELL_SECONDS ?? 60),
+  // How long a capture error stays on screen before the booth returns to idle.
+  errorDwellSeconds: Number(process.env.ERROR_DWELL_SECONDS ?? 10),
   // Most recent videos kept in the gallery index (tmp/gallery.json).
   galleryLimit: Number(process.env.GALLERY_LIMIT ?? 200),
 

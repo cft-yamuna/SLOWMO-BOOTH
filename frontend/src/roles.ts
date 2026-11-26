@@ -75,13 +75,13 @@ export const ROLE_LABELS: Record<Role, { title: string; where: string; blurb: st
   camera: {
     title: 'Camera',
     where: 'Laptop at the camera',
-    blurb: 'Live DSLR preview, the 3-2-1 countdown, pose cues and render progress.',
+    blurb: 'Live DSLR preview, the 3-2-1 countdown and pose cues.',
     icon: '🎥',
   },
   output: {
     title: 'Output',
     where: 'Tablet at the exit',
-    blurb: 'The finished video with its QR code, plus past takes scrolling by.',
+    blurb: 'The latest video with its QR code, plus past takes scrolling by.',
     icon: '✨',
   },
 };
