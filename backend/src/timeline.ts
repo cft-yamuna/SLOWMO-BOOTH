@@ -20,7 +20,9 @@ import { config } from './config.js';
 import { bus } from './bus.js';
 import type { SpeedSegment, StyleDef } from './styles.js';
 import {
-  prepVf,
+  nativeVf,
+  outputScaleVf,
+  PNG_FAST,
   probeFps,
   rifeAvailable,
   runFfmpegSimple,
@@ -135,19 +137,31 @@ export async function renderStyle(
   const seqDir = path.join(jobDir, 'seq');
   for (const d of [srcDir, rifeIn, rifeOut, seqDir]) fs.mkdirSync(d, { recursive: true });
 
+  const timings: string[] = [];
+  let tMark = Date.now();
+  const lap = (label: string) => {
+    const now = Date.now();
+    timings.push(`${label} ${((now - tMark) / 1000).toFixed(1)}s`);
+    tMark = now;
+  };
+
   try {
     bus.status({ type: 'status', message: 'Preparing frames...', progress: 18 });
     await runFfmpegSimple([
       '-y',
       ...(leadIn > 0 ? ['-ss', leadIn.toFixed(3)] : []),
       '-i', rawPath,
-      '-vf', `select='${selectExpr(indices)}',${prepVf()}`,
+      // Native size (no upscale yet): RIFE and PNG I/O handle 2.25x fewer
+      // pixels for a 720p feed; the final encode scales to the output size.
+      '-vf', `select='${selectExpr(indices)}',${nativeVf()}`,
       '-fps_mode', 'passthrough',
       '-frames:v', String(indices.length),
+      ...PNG_FAST,
       path.join(srcDir, '%08d.png'),
     ]);
     const srcFile = new Map<number, string>();
     indices.forEach((idx, k) => srcFile.set(idx, path.join(srcDir, `${pad(k + 1)}.png`)));
+    lap('extract');
 
     if (dense) {
       for (let k = 0; k < dense.n; k++) {
@@ -155,6 +169,7 @@ export async function renderStyle(
       }
       console.log(`[style] ${style.id}: RIFE ${dense.n} -> ${dense.m} frames`);
       await runRife(rifeIn, rifeOut, dense.m);
+      lap('rife');
     }
 
     // 4) Assemble the numbered output sequence (+ hold).
@@ -176,13 +191,14 @@ export async function renderStyle(
     for (let k = 0; k < seq.length; k++) {
       await linkOrCopy(seq[k], path.join(seqDir, `${pad(k + 1)}.png`));
     }
+    lap('link');
 
     // 5) Final encode with the hold effects.
     bus.status({ type: 'status', message: 'Optimizing video quality...', progress: 93 });
     const t0 = (actionFrames / outFps).toFixed(3);
     const inputs = ['-framerate', String(outFps), '-start_number', '1', '-i', path.join(seqDir, '%08d.png')];
     let graph = '[0:v]';
-    const fx: string[] = [];
+    const fx: string[] = [outputScaleVf()];
     if (style.hold?.flash) {
       // Light burst that decays over 0.35s, then a punchier grade + vignette
       // for the rest of the hold.
@@ -192,7 +208,7 @@ export async function renderStyle(
         `vignette=angle=PI/5:enable='gte(t,${t0})'`,
       );
     }
-    graph += fx.length ? fx.join(',') : 'null';
+    graph += fx.join(',');
     const logo = style.hold?.brand && config.brandLogo && fs.existsSync(config.brandLogo) ? config.brandLogo : '';
     if (logo) {
       inputs.push('-loop', '1', '-framerate', String(outFps), '-i', logo);
@@ -214,9 +230,10 @@ export async function renderStyle(
       '-movflags', '+faststart',
       outPath,
     ]);
+    lap('encode');
     console.log(
       `[style] ${style.id}: ${seq.length} frames (${(seq.length / outFps).toFixed(1)}s) from ` +
-        `${indices.length} source frames${style.hold ? `, ${style.hold.seconds}s hold` : ''}`,
+        `${indices.length} source frames${style.hold ? `, ${style.hold.seconds}s hold` : ''} — ${timings.join(', ')}`,
     );
   } finally {
     fs.promises.rm(jobDir, { recursive: true, force: true }).catch(() => undefined);
