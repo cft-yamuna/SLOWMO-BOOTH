@@ -2,7 +2,7 @@
 
 An award-show style **instant slow-motion photo booth**. A DSLR feeds video over
 HDMI into a capture card; **FFmpeg** (not the browser) records it; a Node.js
-backend processes the two-second capture into a portrait **1080×1920** slow-motion
+backend processes the 1.5-second capture into a full-frame landscape slow-motion
 clip; and a polished React frontend drives
 the whole guest experience.
 
@@ -26,9 +26,9 @@ DSLR (Canon EOS M50 Mark II)
 - Elegant, event-ready fullscreen UI (Welcome → Camera → Name → Processing → Output).
 - FFmpeg recording from a **configurable** capture device (webcam in dev, HDMI
   capture card in prod) — change one env var, nothing else.
-- One-tap, **two-second capture**. The whole clip plays at half speed by default
-  (about four seconds of output).
-- Always outputs **portrait 1080×1920** H.264 MP4, intelligently centre-cropped.
+- One-tap, **1.5-second capture**. The whole clip plays at quarter speed by default
+  (about six seconds of output).
+- Exports the full landscape capture frame as an H.264 MP4 (**1280×720** with the bundled camera settings).
 - Real-time processing status via **WebSocket**.
 - Output screen with autoplay/looping preview, **Download**, **Create Another**,
   and an optional **download QR code**.
@@ -203,10 +203,11 @@ the LAN URL so guests can grab their video on their phone.
 | `CAPTURE_VIDEO_SIZE`   | Optional capture resolution                          | `1280x720`         |
 | `CAPTURE_FRAMERATE`    | Requested capture framerate                          | `60`               |
 | `NORMAL_HEAD`         | Normal-speed seconds before slow motion             | `0`                |
-| `SLOW_DURATION`        | Seconds of source footage to slow                    | `2`                |
-| `SLOW_FACTOR`          | Slow-motion factor (2 = half speed)                  | `2`                |
+| `SLOW_DURATION`        | Seconds of source footage to slow                    | `1.5`                |
+| `SLOW_FACTOR`          | Slow-motion factor (4 = quarter speed)                  | `4`                |
 | `SLOWMO_STYLE`         | `rife` (AI, smoothest) / `blend` / `optical` / `stretch` | `rife`         |
 | `OUTPUT_FPS`           | Final video framerate                                | `30`               |
+| `OUTPUT_PORTRAIT`      | Enable a 1080×1920 portrait crop                     | `false`            |
 | `CAPTURE_ROTATE`       | Rotate a portrait-mounted camera: `cw`/`ccw`/`none`  | `none`             |
 | `RIFE_BIN` / `RIFE_MODEL` | Override the bundled RIFE binary / model path     | *(bundled)*        |
 | `RIFE_GPU_ID`          | RIFE device: blank=auto, `-1`=CPU, `0`/`1`=GPU       | *(blank)*          |
@@ -241,17 +242,18 @@ The exact input flags depend on the OS/format. On Windows (dshow):
 ```bash
 ffmpeg -y -f dshow -vcodec mjpeg -framerate 60 -video_size 1280x720 \
   -rtbufsize 256M -i video="USB Video" -c:v libx264 -preset ultrafast \
-  -pix_fmt yuv420p -an -t 2 tmp/raw/raw_<name>.mp4
+  -pix_fmt yuv420p -an -t 3 tmp/raw/raw_<name>.mp4
 ```
 
-`ultrafast` helps the encoder keep up with the live feed. FFmpeg caps the raw
-footage at two seconds; the UI then finalises the MP4 and starts processing.
+`ultrafast` helps the encoder keep up with the live feed. With color-bar
+trimming enabled, FFmpeg captures up to three seconds to allow HDMI lock time.
+The backend takes the first 1.5 seconds of usable footage for the final clip.
 
-### 2. Processing (portrait + whole-clip slow motion)
+### 2. Processing (landscape + whole-clip slow motion)
 
-The backend rotates the source if configured, scales and crops it to portrait,
-then slows the entire usable two-second recording by `SLOW_FACTOR=2`. A full
-two-second capture therefore becomes about four seconds of video. Audio is
+The backend keeps the full capture frame by default and applies any configured rotation.
+It then slows the entire usable 1.5-second recording by `SLOW_FACTOR=4`. A full
+1.5-second capture therefore becomes about six seconds of video. Audio is
 omitted to avoid pitch and sync artifacts. If the capture card emits initial
 color bars while its HDMI signal locks, those frames are removed first.
 

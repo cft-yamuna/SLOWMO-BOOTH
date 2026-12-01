@@ -4,10 +4,10 @@ import { api } from '../api';
 type Phase = 'idle' | 'starting' | 'recording' | 'stopping';
 
 /** Recording auto-stops after this many seconds. */
-const RECORD_SECONDS = 2;
+const RECORD_SECONDS = 1.5;
 
 /**
- * Page 3 — live preview + two-second capture.
+ * Page 3 — live preview + 1.5-second capture.
  *
  * The preview is an MJPEG stream produced by FFmpeg on the BACKEND (shown in an
  * <img>). The browser never opens the capture device itself — that avoids the
@@ -18,7 +18,7 @@ const RECORD_SECONDS = 2;
  *   - Show the backend preview so the guest can frame themselves.
  *   - On "Capture": close the preview stream (releasing the device), then ask
  *     the backend to start FFmpeg recording.
- *   - After two seconds: ask the backend to stop; the render runs in the background
+ *   - After 1.5 seconds: ask the backend to finalize; the render runs in the background
  *     while the guest types their name (onCaptured advances to the name screen).
  *
  * The name is collected AFTER capture, so recording starts without one — the
@@ -96,8 +96,8 @@ export default function Camera({
     };
   }, [phase]);
 
-  // Auto-stop the recording after two seconds. FFmpeg also caps the raw footage
-  // at two seconds, so the clip length does not depend on request latency.
+  // Request finalization after the countdown. The backend may still be
+  // recording extra frames to cover the capture card's HDMI lock time.
   useEffect(() => {
     if (phase !== 'recording') return;
     const id = window.setTimeout(() => endRef.current(), RECORD_SECONDS * 1000);
@@ -162,72 +162,69 @@ export default function Camera({
   }
 
   return (
-    <div className="flex h-full w-full items-center justify-center p-4 sm:p-8">
-      {/* Portrait framing (9:16) to match the 1080x1920 capture, sized by the
-          screen height so the tall preview fills the booth display. */}
-      <div className="relative h-full max-h-[88vh] aspect-[9/16] overflow-hidden rounded-[2rem] border border-white/10 bg-black shadow-2xl">
-        {/* Live preview (MJPEG from the backend). Hidden while recording. */}
-        {previewSrc && !recording && (
-          <img
-            src={previewSrc}
-            alt="Live preview"
-            onError={() => {
-              setPreviewError(true);
-              retryPreview();
-            }}
-            onLoad={() => {
-              setPreviewError(false);
-              setPreviewLoaded(true);
-              previewRetries.current = 0;
-            }}
-            className="h-full w-full object-cover"
-          />
-        )}
-
-        {/* Preview connecting / unavailable. Stays up until the first real frame
-            loads (color-bar frames are dropped by the backend), so there's no
-            bar flash and no black gap during the HDMI re-lock. */}
-        {!recording && (!previewSrc || !previewLoaded || previewError) && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-white/50">
-            <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-white/20 border-t-gold" />
-            <span className="text-sm">
-              {previewError ? 'Waiting for camera signal…' : 'Connecting to camera…'}
-            </span>
-          </div>
-        )}
-
-        {/* Recording backdrop (device is busy recording, so no preview) */}
-        {recording && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#1a0b0b] to-black">
-            <div className="relative flex items-center justify-center">
-              <span className="absolute inline-flex h-24 w-24 animate-pulse-ring rounded-full bg-red-500/40" />
-              <span className="relative inline-flex h-5 w-5 rounded-full bg-red-500 shadow-[0_0_30px_8px_rgba(239,68,68,0.7)]" />
-            </div>
-            <p className="mt-10 text-lg font-medium tracking-wide text-white/80">
-              {phase === 'stopping' ? 'Finalizing clip…' : 'Recording in progress…'}
-            </p>
-            <p className="mt-2 text-sm text-white/40">Capturing {RECORD_SECONDS} seconds</p>
-          </div>
-        )}
-
-        {/* Name overlay (top) */}
-        <div className="absolute left-0 right-0 top-0 flex items-center justify-between p-5">
-          <span className="rounded-full bg-black/40 px-4 py-1.5 text-sm font-medium backdrop-blur-md">
-            🎬 Strike a pose
-          </span>
-          {recording && (
-            <span className="flex items-center gap-2 rounded-full bg-red-600/90 px-4 py-1.5 text-sm font-semibold">
-              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />
-              REC {elapsed.toFixed(1)}s
-            </span>
+    <div className="h-full w-full overflow-y-auto p-4 sm:p-8">
+      <div className="flex min-h-full flex-col items-center justify-center gap-4">
+        <div className="relative aspect-video w-full max-w-[min(72rem,110vh)] overflow-hidden rounded-[2rem] border border-white/10 bg-black shadow-2xl">
+          {/* Live preview (MJPEG from the backend). Hidden while recording. */}
+          {previewSrc && !recording && (
+            <img
+              src={previewSrc}
+              alt="Live preview"
+              onError={() => {
+                setPreviewError(true);
+                retryPreview();
+              }}
+              onLoad={() => {
+                setPreviewError(false);
+                setPreviewLoaded(true);
+                previewRetries.current = 0;
+              }}
+              className="h-full w-full object-contain"
+            />
           )}
+
+          {/* Preview connecting / unavailable. Stays up until the first real frame
+              loads (color-bar frames are dropped by the backend), so there's no
+              bar flash and no black gap during the HDMI re-lock. */}
+          {!recording && (!previewSrc || !previewLoaded || previewError) && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-white/50">
+              <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-white/20 border-t-gold" />
+              <span className="text-sm">
+                {previewError ? 'Waiting for camera signal…' : 'Connecting to camera…'}
+              </span>
+            </div>
+          )}
+
+          {/* Recording backdrop (device is busy recording, so no preview) */}
+          {recording && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#1a0b0b] to-black">
+              <div className="relative flex items-center justify-center">
+                <span className="absolute inline-flex h-24 w-24 animate-pulse-ring rounded-full bg-red-500/40" />
+                <span className="relative inline-flex h-5 w-5 rounded-full bg-red-500 shadow-[0_0_30px_8px_rgba(239,68,68,0.7)]" />
+              </div>
+              <p className="mt-6 text-lg font-medium tracking-wide text-white/80 sm:mt-10">
+                {phase === 'stopping' ? 'Finalizing clip…' : 'Recording in progress…'}
+              </p>
+              <p className="mt-2 text-sm text-white/40">Capturing {RECORD_SECONDS} seconds</p>
+            </div>
+          )}
+
+          {/* Name overlay (top) */}
+          <div className="absolute left-0 right-0 top-0 flex items-center justify-between p-5">
+            <span className="rounded-full bg-black/40 px-4 py-1.5 text-sm font-medium backdrop-blur-md">
+              🎬 Strike a pose
+            </span>
+            {recording && (
+              <span className="flex items-center gap-2 rounded-full bg-red-600/90 px-4 py-1.5 text-sm font-semibold">
+                <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />
+                REC {elapsed.toFixed(1)}s
+              </span>
+            )}
+          </div>
         </div>
 
-        {/* Cinematic letterbox hint */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-40 bg-gradient-to-t from-black/80 to-transparent" />
-
-        {/* Instructions + control (bottom) */}
-        <div className="absolute inset-x-0 bottom-0 flex flex-col items-center gap-4 p-6">
+        {/* Capture controls */}
+        <div className="flex w-full flex-col items-center gap-3">
           {!recording && (
             <p className="text-center text-white/75">Press Capture when you're ready.</p>
           )}

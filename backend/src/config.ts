@@ -82,11 +82,11 @@ export const config = {
   // for capture cards; leave blank for ordinary webcams.
   captureVcodec: process.env.CAPTURE_INPUT_VCODEC || '',
 
-  // Slow the full two-second recording by default. These settings still allow
+  // Slow the full 1.5-second recording by default. These settings still allow
   // a shorter slow window when explicitly configured.
   normalHead: Number(process.env.NORMAL_HEAD ?? 0), // normal seconds before the slow window
-  slowDuration: Number(process.env.SLOW_DURATION ?? 2), // length of the slowed window
-  slowFactor: Number(process.env.SLOW_FACTOR ?? 2), // 2 = half speed
+  slowDuration: Number(process.env.SLOW_DURATION ?? 1.5), // length of the slowed window
+  slowFactor: Number(process.env.SLOW_FACTOR ?? 4), // 4 = quarter speed
 
   // --- Video encoder --------------------------------------------------------
   // 'libx264'    = CPU software encode; quality controlled by CRF + preset.
@@ -114,14 +114,11 @@ export const config = {
   // NVENC quality preset for the final encode: p1 (fastest) .. p7 (best).
   outputNvencPreset: process.env.OUTPUT_NVENC_PRESET || 'p6',
 
-  // Portrait target size (used only when OUTPUT_PORTRAIT is true).
+  // A portrait crop is optional. By default export the full capture frame.
   outputWidth: 1080,
   outputHeight: 1920,
+  outputPortrait: bool(process.env.OUTPUT_PORTRAIT, false),
   outputFps: Number(process.env.OUTPUT_FPS ?? 30),
-
-  // When false, keep the native captured frame (e.g. 1920x1080 landscape)
-  // instead of producing portrait 1080x1920.
-  outputPortrait: bool(process.env.OUTPUT_PORTRAIT, true),
 
   // Rotate the capture for a portrait-mounted camera ('cw', 'ccw', or 'none').
   // With a portrait-mounted camera + 'cw'/'ccw', a 1920x1080 signal becomes a

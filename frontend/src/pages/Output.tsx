@@ -68,11 +68,9 @@ export default function Output({
   }, [filename]);
 
   return (
-    <div className="flex h-full w-full items-center justify-center p-4 sm:p-8">
-      <div className="animate-fade-up flex h-full max-h-[94vh] w-full max-w-6xl flex-col items-center justify-center gap-8 lg:flex-row lg:gap-12">
-        {/* Portrait video player (9:16) to match the 1080x1920 output, sized by
-            screen height. Sits on the LEFT; the details + QR sit to its right. */}
-        <div className="relative h-[60vh] lg:h-[82vh] aspect-[9/16] shrink-0 overflow-hidden rounded-[2rem] border border-white/10 bg-black shadow-2xl">
+    <div className="h-full w-full overflow-y-auto p-4 sm:p-8">
+      <div className="animate-fade-up mx-auto flex min-h-full w-full max-w-6xl flex-col items-center justify-center gap-8 lg:flex-row lg:gap-12">
+        <div className="relative aspect-video w-full overflow-hidden rounded-[2rem] border border-white/10 bg-black shadow-2xl lg:min-w-0 lg:flex-1">
           {videoError ? (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center text-white/60">
               <span className="mb-3 text-4xl">😕</span>

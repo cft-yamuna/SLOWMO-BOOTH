@@ -4,8 +4,8 @@
  *  1. Recording: FFmpeg captures directly from the configured device
  *     (laptop webcam in dev, HDMI capture card in prod). The browser NEVER
  *     records — it only tells us to start/stop.
- *  2. Processing: the raw clip is converted to portrait 1080x1920 and a
- *     slow-motion effect is applied to the full two-second clip by default.
+ *  2. Processing: the raw clip is framed for export and a
+ *     slow-motion effect is applied to the full 1.5-second clip by default.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -95,7 +95,8 @@ function rotateFilter(): string {
 // Recording state
 // ---------------------------------------------------------------------------
 
-const RECORD_SECONDS = 2;
+const RECORD_SECONDS = 1.5;
+const HDMI_LOCK_ALLOWANCE_SECONDS = 1.5;
 
 interface RecordingState {
   active: boolean;
@@ -154,11 +155,6 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
   stopPreview();
   await delay(250);
 
-  // Rotate the preview too, so a portrait-mounted camera isn't shown sideways.
-  // Scale by HEIGHT (1080) so portrait previews stay crisp on a tall display;
-  // it's a local stream, so we can afford the extra resolution/quality.
-  const rot = rotateFilter();
-
   // Drop the capture card's leading SMPTE color-bar ("no signal") frames so the
   // preview stays blank (showing the "Connecting…" state) until the real feed
   // locks, instead of flashing the bars. The bars are a fixed high-saturation
@@ -168,7 +164,7 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
   const dropBars = config.trimColorBars
     ? 'signalstats,metadata=mode=select:key=lavfi.signalstats.SATAVG:value=90:function=less,'
     : '';
-  const previewVf = dropBars + (rot ? `${rot},` : '') + 'scale=-2:1080';
+  const previewVf = dropBars + prepVf() + ',scale=-2:720';
 
   const args = [
     ...buildInputArgs(),
@@ -307,6 +303,7 @@ export async function startRecording(name: string): Promise<{ rawPath: string }>
 
 /** Single attempt to open the device and begin recording. */
 async function attemptStart(rawPath: string, name: string): Promise<void> {
+  const rawSeconds = RECORD_SECONDS + (config.trimColorBars ? HDMI_LOCK_ALLOWANCE_SECONDS : 0);
   // Encode the live capture to a temporary, visually-lossless H.264 file. A fast
   // preset keeps us real-time; the low CRF preserves quality for processing.
   const args = [
@@ -315,7 +312,7 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
     ...videoEncodeArgs('record'),
     '-pix_fmt', 'yuv420p',
     '-an', // record video only; final output is muted anyway
-    '-t', String(RECORD_SECONDS), // cap the recorded footage, independent of UI/network timing
+    '-t', String(rawSeconds),
     rawPath,
   ];
 
@@ -367,7 +364,7 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
   // If ffmpeg fails before the clip is complete (e.g. the capture feed drops),
   // reset the state and tell the UI so it can offer another attempt.
   proc.on('close', (code) => {
-    // A clean exit is expected when FFmpeg reaches the two-second output cap.
+    // A clean exit is expected when FFmpeg reaches the recording duration cap.
     // Leave the state intact so /record/stop can finalize and process the file.
     if (state.proc === proc && state.active && !state.stopping && code !== 0) {
       console.error('[ffmpeg record] capture process exited unexpectedly.', stderr.split('\n').slice(-3).join(' ').trim());
@@ -391,48 +388,40 @@ function resetRecording() {
 // ---------------------------------------------------------------------------
 
 export async function stopRecording(): Promise<{ rawPath: string; name: string }> {
-  if (!state.active || !state.proc || !state.rawPath) {
+  if (!state.active || !state.proc || !state.rawPath || state.stopping) {
     throw new Error('No active recording to stop.');
   }
   const proc = state.proc;
   const rawPath = state.rawPath;
   const name = state.name;
-  // Mark a graceful stop so the crash handler doesn't fire a spurious error.
+  // The UI requests finalization after the visible recording countdown. Let
+  // FFmpeg reach its raw capture limit so the countdown can't cut off usable
+  // footage while the capture card is still locking onto HDMI.
   state.stopping = true;
 
-  await new Promise<void>((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      resolve();
-    };
-
-    // If ffmpeg has already exited, there's nothing to wait for.
-    if (proc.exitCode !== null || proc.killed) {
-      finish();
-      return;
+  try {
+    if (proc.exitCode !== 0) {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        throw new Error('The camera stopped before the recording was complete. Please try again.');
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          proc.removeListener('close', onClose);
+          proc.kill('SIGKILL');
+          reject(new Error('The camera timed out while recording. Please try again.'));
+        }, 5000);
+        function onClose(code: number | null) {
+          clearTimeout(timer);
+          if (code === 0) resolve();
+          else reject(new Error('The camera stopped before the recording was complete. Please try again.'));
+        }
+        proc.once('close', onClose);
+      });
     }
-    proc.once('close', finish);
-
-    // Sending "q" to ffmpeg's stdin makes it finalise the file cleanly
-    // (writes the moov atom) — works on Windows, macOS and Linux.
-    try {
-      proc.stdin?.write('q');
-      proc.stdin?.end();
-    } catch {
-      try { proc.kill('SIGINT'); } catch { /* ignore */ }
-    }
-
-    // Safety net: force-kill if it refuses to exit.
-    setTimeout(() => {
-      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-      finish();
-    }, 5000);
-  });
-
-  resetRecording();
-  return { rawPath, name };
+    return { rawPath, name };
+  } finally {
+    resetRecording();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -482,7 +471,6 @@ function detectLeadInBars(file: string, duration: number): Promise<number> {
     if (scan < 0.2) return resolve(0);
 
     const SAT_BARS = 90; // bars ~107; real footage well below this
-    const MAX_TRIM = Math.min(5, duration * 0.6); // safety cap
 
     const proc = spawn(
       config.ffmpegPath,
@@ -508,7 +496,7 @@ function detectLeadInBars(file: string, duration: number): Promise<number> {
       // No bars (real footage from the first frame), or bars filled the whole
       // scan window (treat as none rather than risk trimming real content).
       if (firstReal <= 0.05) return resolve(0);
-      resolve(Math.min(firstReal, MAX_TRIM));
+      resolve(firstReal);
     });
   });
 }
@@ -516,7 +504,7 @@ function detectLeadInBars(file: string, duration: number): Promise<number> {
 // ---------------------------------------------------------------------------
 // Build the slow-motion filter_complex.
 //
-// We scale+crop the whole clip to portrait 1080x1920 ONCE, then split it into
+// We frame the whole clip once, then split it into
 // up to three time segments and re-time only the middle one:
 //
 //   [normal] [SLOW] [normal]
@@ -536,10 +524,7 @@ export function buildSlowMoFilter(duration: number): {
     slowFactor,
     normalHead,
     slowDuration,
-    outputWidth: W,
-    outputHeight: H,
     outputFps,
-    outputPortrait,
     slowmoStyle,
   } = config;
 
@@ -559,20 +544,8 @@ export function buildSlowMoFilter(duration: number): {
 
   const n = segments.length;
 
-  // 1) Prep. Optionally rotate a portrait-mounted camera (lossless), then either
-  //    fit to portrait 1080x1920 or keep the native frame.
-  //    We deliberately do NOT change the framerate here — keeping every
-  //    captured frame is what feeds smooth slow motion. Final fps is set once,
-  //    at the output stage (-r outputFps).
-  //
-  //    With a portrait-mounted camera (captureRotate set), transpose turns the
-  //    1920x1080 signal into an exact 1080x1920 frame, so the scale+crop below
-  //    is an identity pass — full quality, nothing thrown away.
-  const rot = rotateFilter();
-  const rotStep = rot ? `${rot},` : '';
-  const prep = outputPortrait
-    ? `[0:v]${rotStep}scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1[v]`
-    : `[0:v]${rotStep}setsar=1[v]`;
+  // 1) Frame the source at its native frame rate before interpolation.
+  const prep = `[0:v]${prepVf()}[v]`;
 
   // 2) Split into the required number of identical streams.
   const splitLabels = segments.map((_, i) => `[v${i}]`).join('');
@@ -722,15 +695,13 @@ function rifeAvailable(): boolean {
   }
 }
 
-/** Plain (label-free) prep filter: rotate a portrait-mounted camera, then fit
- *  to portrait 1080x1920 (or keep native). Shared by the RIFE segments so the
- *  interpolated middle and the source head/tail line up pixel-for-pixel. */
+/** Rotate the camera feed and apply the optional portrait crop. */
 function prepVf(): string {
-  const { outputWidth: W, outputHeight: H, outputPortrait } = config;
+  const { outputWidth, outputHeight, outputPortrait } = config;
   const rot = rotateFilter();
   const rotStep = rot ? `${rot},` : '';
   return outputPortrait
-    ? `${rotStep}scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1`
+    ? `${rotStep}scale=${outputWidth}:${outputHeight}:force_original_aspect_ratio=increase,crop=${outputWidth}:${outputHeight},setsar=1`
     : `${rotStep}setsar=1`;
 }
 
@@ -826,7 +797,7 @@ function runRife(inDir: string, outDir: string, targetFrames: number): Promise<v
 
 /**
  * Full RIFE slow-mo render:
- *   1. extract the SLOW window's native frames to PNG (prepped to portrait),
+ *   1. extract the SLOW window's frames to PNG with the export framing,
  *   2. RIFE-interpolate them to the exact frame count the slowed section needs,
  *   3. concat [source head] + [interpolated slow] + [source tail] in one
  *      final GPU encode at outputFps.
@@ -872,7 +843,7 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
   fs.mkdirSync(outDir, { recursive: true });
 
   try {
-    // 1) Extract the slow window's real frames (prepped to portrait), keeping
+    // 1) Extract the slow window's real frames with the export framing, keeping
     //    their native timing (-fps_mode passthrough = no dup/drop).
     bus.status({ type: 'status', message: 'Preparing frames...', progress: 20 });
     await runFfmpegSimple([
@@ -1007,12 +978,12 @@ export async function processPipeline(rawPath: string, name: string): Promise<vo
     // Skip any leading color-bar "no signal" frames the capture card baked in
     // while the HDMI input re-locked, so they never reach the final video.
     const leadIn = await detectLeadInBars(rawPath, duration);
-    const effDuration = duration - leadIn;
+    const effDuration = Math.min(RECORD_SECONDS, duration - leadIn);
     if (effDuration < 0.4) {
       throw new Error('The recording had no usable footage (camera signal never locked). Please try again.');
     }
     if (leadIn > 0.05) {
-      console.log(`[process] trimming ${leadIn.toFixed(2)}s of leading color bars (no-signal); ${effDuration.toFixed(2)}s of footage remains.`);
+      console.log(`[process] trimming ${leadIn.toFixed(2)}s of leading color bars (no-signal); using ${effDuration.toFixed(2)}s of footage.`);
     }
 
     bus.status({ type: 'status', message: 'Applying slow-motion effect...', progress: 15 });

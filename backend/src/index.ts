@@ -44,7 +44,8 @@ server.listen(config.port, () => {
   console.log(`  →  HTTP/API : http://localhost:${config.port}/api`);
   console.log(`  →  WebSocket: ws://localhost:${config.port}/ws`);
   console.log(`  →  Capture  : ${config.captureInputFormat} / "${config.captureDevice}"`);
-  console.log(`  →  Output   : ${config.outputWidth}x${config.outputHeight}, ${config.slowFactor}x slow-mo (${config.slowDuration}s window, ${config.normalHead}s in)\n`);
+  const outputSize = config.outputPortrait ? `${config.outputWidth}x${config.outputHeight}` : 'native frame size';
+  console.log(`  →  Output   : ${outputSize}, ${config.slowFactor}x slow-mo (${config.slowDuration}s window, ${config.normalHead}s in)\n`);
 });
 
 // Don't let an unexpected async error take the whole booth down mid-event.
