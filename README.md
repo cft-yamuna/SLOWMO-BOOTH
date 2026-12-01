@@ -2,8 +2,8 @@
 
 An award-show style **instant slow-motion photo booth**. A DSLR feeds video over
 HDMI into a capture card; **FFmpeg** (not the browser) records it; a Node.js
-backend processes it into a portrait **1080×1920** clip with an iPhone/Google
-Photos style **partial slow-motion** effect; and a polished React frontend drives
+backend processes the two-second capture into a portrait **1080×1920** slow-motion
+clip; and a polished React frontend drives
 the whole guest experience.
 
 ```
@@ -16,18 +16,18 @@ DSLR (Canon EOS M50 Mark II)
 ```
 
 > The browser **never** uses `MediaRecorder` to record the real video. It only
-> shows a live preview and tells the backend when to start/stop. FFmpeg does the
+> shows a live preview and tells the backend when to start and finish. FFmpeg does the
 > actual capture from the configured device.
 
 ---
 
 ## ✨ Features
 
-- Elegant, event-ready fullscreen UI (Welcome → Name → Camera → Processing → Output).
+- Elegant, event-ready fullscreen UI (Welcome → Camera → Name → Processing → Output).
 - FFmpeg recording from a **configurable** capture device (webcam in dev, HDMI
   capture card in prod) — change one env var, nothing else.
-- **Partial** slow motion: only the middle ~2s is slowed to 2×; the rest stays
-  normal speed, merged seamlessly. (Configurable.)
+- One-tap, **two-second capture**. The whole clip plays at half speed by default
+  (about four seconds of output).
 - Always outputs **portrait 1080×1920** H.264 MP4, intelligently centre-cropped.
 - Real-time processing status via **WebSocket**.
 - Output screen with autoplay/looping preview, **Download**, **Create Another**,
@@ -135,7 +135,7 @@ cp frontend/.env.example frontend/.env
    - Frontend: <http://localhost:5173>
    - Backend:  <http://localhost:4000/api/health>
 
-4. Walk through: **Start → enter name → Capture → End → watch it render →
+4. Walk through: **Start → Capture → automatic stop after 2s → enter name →
    Download**.
 
 > **Note on the preview:** the browser preview is released the moment you press
@@ -157,12 +157,15 @@ cp frontend/.env.example frontend/.env
    ```env
    CAPTURE_INPUT_FORMAT=dshow
    CAPTURE_DEVICE=USB Video
-   # optional, if the card supports it:
-   CAPTURE_VIDEO_SIZE=1920x1080
-   CAPTURE_FRAMERATE=30
+   # use the highest genuine frame rate the camera and card support:
+   CAPTURE_VIDEO_SIZE=1280x720
+   CAPTURE_FRAMERATE=60
+   CAPTURE_INPUT_VCODEC=mjpeg
    ```
 
-   Nothing else in the app changes — only the device configuration.
+   Check the card's advertised modes with
+   `ffmpeg -list_options true -f dshow -i video="USB Video"`. The true frame
+   rate cannot exceed the camera's HDMI signal, even if the card advertises 60 fps.
 
 4. **Build once, then run the stable production server:**
 
@@ -197,12 +200,13 @@ the LAN URL so guests can grab their video on their phone.
 | `CAPTURE_INPUT_FORMAT` | `dshow` / `avfoundation` / `v4l2`                    | `dshow`            |
 | `CAPTURE_DEVICE`       | Device **name** (Win/mac) or **path** (Linux)        | `USB Video`        |
 | `CAPTURE_AUDIO_DEVICE` | Optional audio device (blank = video only)           | *(blank)*          |
-| `CAPTURE_VIDEO_SIZE`   | Optional capture resolution                          | `1920x1080`        |
-| `CAPTURE_FRAMERATE`    | Optional capture framerate                           | `30`               |
-| `SLOW_DURATION`        | Seconds in the middle to slow down                   | `2`                |
+| `CAPTURE_VIDEO_SIZE`   | Optional capture resolution                          | `1280x720`         |
+| `CAPTURE_FRAMERATE`    | Requested capture framerate                          | `60`               |
+| `NORMAL_HEAD`         | Normal-speed seconds before slow motion             | `0`                |
+| `SLOW_DURATION`        | Seconds of source footage to slow                    | `2`                |
 | `SLOW_FACTOR`          | Slow-motion factor (2 = half speed)                  | `2`                |
 | `SLOWMO_STYLE`         | `rife` (AI, smoothest) / `blend` / `optical` / `stretch` | `rife`         |
-| `OUTPUT_FPS`           | Final video framerate                                | `60`               |
+| `OUTPUT_FPS`           | Final video framerate                                | `30`               |
 | `CAPTURE_ROTATE`       | Rotate a portrait-mounted camera: `cw`/`ccw`/`none`  | `none`             |
 | `RIFE_BIN` / `RIFE_MODEL` | Override the bundled RIFE binary / model path     | *(bundled)*        |
 | `RIFE_GPU_ID`          | RIFE device: blank=auto, `-1`=CPU, `0`/`1`=GPU       | *(blank)*          |
@@ -235,54 +239,27 @@ WebSocket messages: `{ type: 'status'|'done'|'error', message, progress?, filena
 The exact input flags depend on the OS/format. On Windows (dshow):
 
 ```bash
-ffmpeg -y -f dshow -framerate 30 -rtbufsize 256M -i video="USB Video" \
-  -c:v libx264 -preset ultrafast -pix_fmt yuv420p -an tmp/raw/raw_<name>.mp4
+ffmpeg -y -f dshow -vcodec mjpeg -framerate 60 -video_size 1280x720 \
+  -rtbufsize 256M -i video="USB Video" -c:v libx264 -preset ultrafast \
+  -pix_fmt yuv420p -an -t 2 tmp/raw/raw_<name>.mp4
 ```
 
-`ultrafast` keeps up with the live feed without dropping frames. Recording is
-stopped by sending `q` to FFmpeg's stdin, which finalises the MP4 cleanly.
+`ultrafast` helps the encoder keep up with the live feed. FFmpeg caps the raw
+footage at two seconds; the UI then finalises the MP4 and starts processing.
 
-### 2. Processing (portrait + partial slow-mo)
+### 2. Processing (portrait + whole-clip slow motion)
 
-We probe the duration, then build a single `filter_complex` that:
-
-1. Scales + centre-crops the whole clip to portrait **1080×1920**
-   (`force_original_aspect_ratio=increase` preserves aspect ratio, then crop).
-2. `split`s it into up to three time segments.
-3. Re-times **only the middle segment** with `setpts=2.0*(PTS-STARTPTS)` (2×
-   slower); the surrounding segments stay at normal speed.
-4. `concat`s the segments back into one seamless clip.
-
-For a 6-second clip the middle 2 seconds (≈2s–4s) become 2× slow motion:
-
-```
-0–2s  normal  →  2–4s  SLOW (2×)  →  4–6s  normal
-```
-
-Example of the generated command (a 3-segment clip):
-
-```bash
-ffmpeg -y -i raw.mp4 -filter_complex "\
-[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30[v];\
-[v]split=3[v0][v1][v2];\
-[v0]trim=start=0.000:end=2.000,setpts=PTS-STARTPTS[s0];\
-[v1]trim=start=2.000:end=4.000,setpts=2.000*(PTS-STARTPTS)[s1];\
-[v2]trim=start=4.000,setpts=PTS-STARTPTS[s2];\
-[s0][s1][s2]concat=n=3:v=1:a=0[out]" \
-  -map "[out]" -r 30 -c:v libx264 -preset medium -crf 18 \
-  -pix_fmt yuv420p -movflags +faststart tmp/videos/<name>.mp4
-```
-
-Very short clips are handled gracefully (empty leading/trailing segments are
-dropped so `concat` never breaks). Audio is dropped (`a=0` / output is muted),
-which is typical for slow-motion booth clips and avoids pitch/sync artifacts.
+The backend rotates the source if configured, scales and crops it to portrait,
+then slows the entire usable two-second recording by `SLOW_FACTOR=2`. A full
+two-second capture therefore becomes about four seconds of video. Audio is
+omitted to avoid pitch and sync artifacts. If the capture card emits initial
+color bars while its HDMI signal locks, those frames are removed first.
 
 ### 3. Buttery slow-motion via AI interpolation (RIFE) — the default
 
-`SLOWMO_STYLE=rife` (the default) interpolates the slow segment with
+`SLOWMO_STYLE=rife` interpolates the slow-motion clip with
 **[rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan)** on the GPU
-instead of `setpts`/`minterpolate`. Only the middle slow window is interpolated
-(never the whole clip), so it stays fast. It synthesises **exactly** the number
+instead of `setpts`/`minterpolate`. It synthesises **exactly** the number
 of frames the slowed section needs (`slowLen × SLOW_FACTOR × OUTPUT_FPS`), which
 makes it **source-fps-agnostic**: 30, 50 or 60fps capture all produce smooth
 output with no config change. If the RIFE binary/model is missing it falls back
@@ -303,7 +280,7 @@ Other styles remain available: `blend` (soft motion blur, CPU, fast), `optical`
 | "Capture device … was not found"          | Run the list command; copy the exact device name into `.env`.       |
 | "Capture device … is busy"                | Close other apps using the camera (Zoom, browser tabs, OBS).        |
 | "FFmpeg not found"                        | Install FFmpeg or set `FFMPEG_PATH`/`FFPROBE_PATH`.                  |
-| Recording is too short / empty            | Hold the recording a bit longer (needs ≳0.5s).                       |
+| Recording is too short / empty            | Check that the HDMI signal is live before pressing Capture.          |
 | Video won't play on the Output screen     | Check the backend console for FFmpeg errors; set `VERBOSE_FFMPEG=true`. |
 | QR code on phone can't download           | Phone must be on the same Wi-Fi; use the PC's LAN IP, not localhost. |
 | dshow device name with special characters | Keep the name exactly as listed, including spaces.                   |

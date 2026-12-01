@@ -82,12 +82,10 @@ export const config = {
   // for capture cards; leave blank for ordinary webcams.
   captureVcodec: process.env.CAPTURE_INPUT_VCODEC || '',
 
-  // Slow-motion behaviour. The clip plays normal -> slow -> normal, with all
-  // times measured on the ORIGINAL recording (not the slowed output): the first
-  // `normalHead` seconds stay at normal speed, then a `slowDuration`-second
-  // window is slowed by `slowFactor`, then the rest plays at normal speed.
-  normalHead: Number(process.env.NORMAL_HEAD ?? 0.6), // normal seconds before the slow window
-  slowDuration: Number(process.env.SLOW_DURATION ?? 0.5), // length of the slowed window
+  // Slow the full two-second recording by default. These settings still allow
+  // a shorter slow window when explicitly configured.
+  normalHead: Number(process.env.NORMAL_HEAD ?? 0), // normal seconds before the slow window
+  slowDuration: Number(process.env.SLOW_DURATION ?? 2), // length of the slowed window
   slowFactor: Number(process.env.SLOW_FACTOR ?? 2), // 2 = half speed
 
   // --- Video encoder --------------------------------------------------------

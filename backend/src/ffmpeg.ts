@@ -5,8 +5,7 @@
  *     (laptop webcam in dev, HDMI capture card in prod). The browser NEVER
  *     records — it only tells us to start/stop.
  *  2. Processing: the raw clip is converted to portrait 1080x1920 and a
- *     Google-Photos / iPhone style partial slow-motion effect is applied to
- *     ONLY the middle section of the clip.
+ *     slow-motion effect is applied to the full two-second clip by default.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -96,13 +95,15 @@ function rotateFilter(): string {
 // Recording state
 // ---------------------------------------------------------------------------
 
+const RECORD_SECONDS = 2;
+
 interface RecordingState {
   active: boolean;
   proc: ChildProcess | null;
   rawPath: string | null;
   name: string;
   startedAt: number | null;
-  // True between the user pressing End and ffmpeg closing, so the crash handler
+  // True between the stop request and ffmpeg closing, so the crash handler
   // can tell a graceful stop apart from an unexpected death.
   stopping: boolean;
 }
@@ -314,6 +315,7 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
     ...videoEncodeArgs('record'),
     '-pix_fmt', 'yuv420p',
     '-an', // record video only; final output is muted anyway
+    '-t', String(RECORD_SECONDS), // cap the recorded footage, independent of UI/network timing
     rawPath,
   ];
 
@@ -362,12 +364,12 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
     throw new Error(describeDeviceError(stderr));
   }
 
-  // Recording is now live. If ffmpeg dies on its own before the user presses End
-  // (e.g. the capture feed drops or emits corrupt frames), reset the state and
-  // tell the UI — otherwise the booth would stay "recording" forever and the End
-  // button would hit a backend with nothing to stop.
-  proc.on('close', () => {
-    if (state.proc === proc && state.active && !state.stopping) {
+  // If ffmpeg fails before the clip is complete (e.g. the capture feed drops),
+  // reset the state and tell the UI so it can offer another attempt.
+  proc.on('close', (code) => {
+    // A clean exit is expected when FFmpeg reaches the two-second output cap.
+    // Leave the state intact so /record/stop can finalize and process the file.
+    if (state.proc === proc && state.active && !state.stopping && code !== 0) {
       console.error('[ffmpeg record] capture process exited unexpectedly.', stderr.split('\n').slice(-3).join(' ').trim());
       resetRecording();
       bus.status({ type: 'error', message: 'The camera feed dropped during recording. Please try again.' });
@@ -903,6 +905,7 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
     if (!hasHead && !hasTail) {
       // Whole clip is the slow window: just encode the interpolated frames.
       finalArgs.push(
+        '-map', '1:v:0',
         '-r', String(outputFps),
         ...videoEncodeArgs('output'),
         '-pix_fmt', 'yuv420p',

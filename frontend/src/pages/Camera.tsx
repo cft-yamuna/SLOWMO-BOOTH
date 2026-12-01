@@ -4,10 +4,10 @@ import { api } from '../api';
 type Phase = 'idle' | 'starting' | 'recording' | 'stopping';
 
 /** Recording auto-stops after this many seconds. */
-const MAX_RECORD_SECONDS = 10;
+const RECORD_SECONDS = 2;
 
 /**
- * Page 3 — live preview + Capture/End control.
+ * Page 3 — live preview + two-second capture.
  *
  * The preview is an MJPEG stream produced by FFmpeg on the BACKEND (shown in an
  * <img>). The browser never opens the capture device itself — that avoids the
@@ -17,8 +17,8 @@ const MAX_RECORD_SECONDS = 10;
  * Flow:
  *   - Show the backend preview so the guest can frame themselves.
  *   - On "Capture": close the preview stream (releasing the device), then ask
- *     the backend to start FFmpeg recording. Button becomes "End".
- *   - On "End": ask the backend to stop; the render then runs in the background
+ *     the backend to start FFmpeg recording.
+ *   - After two seconds: ask the backend to stop; the render runs in the background
  *     while the guest types their name (onCaptured advances to the name screen).
  *
  * The name is collected AFTER capture, so recording starts without one — the
@@ -96,11 +96,11 @@ export default function Camera({
     };
   }, [phase]);
 
-  // Auto-stop the recording after MAX_RECORD_SECONDS. Cleared if the guest ends
-  // early or the phase changes.
+  // Auto-stop the recording after two seconds. FFmpeg also caps the raw footage
+  // at two seconds, so the clip length does not depend on request latency.
   useEffect(() => {
     if (phase !== 'recording') return;
-    const id = window.setTimeout(() => endRef.current(), MAX_RECORD_SECONDS * 1000);
+    const id = window.setTimeout(() => endRef.current(), RECORD_SECONDS * 1000);
     return () => window.clearTimeout(id);
   }, [phase]);
 
@@ -132,7 +132,7 @@ export default function Camera({
   }
 
   async function handleEnd() {
-    if (phase !== 'recording') return; // disable repeated clicks
+    if (phase !== 'recording') return; // disable repeated stop requests
     setPhase('stopping');
     try {
       await api.stopRecording();
@@ -204,9 +204,9 @@ export default function Camera({
               <span className="relative inline-flex h-5 w-5 rounded-full bg-red-500 shadow-[0_0_30px_8px_rgba(239,68,68,0.7)]" />
             </div>
             <p className="mt-10 text-lg font-medium tracking-wide text-white/80">
-              Recording in progress…
+              {phase === 'stopping' ? 'Finalizing clip…' : 'Recording in progress…'}
             </p>
-            <p className="mt-2 text-sm text-white/40">Stops automatically at {MAX_RECORD_SECONDS}s</p>
+            <p className="mt-2 text-sm text-white/40">Capturing {RECORD_SECONDS} seconds</p>
           </div>
         )}
 
@@ -238,21 +238,13 @@ export default function Camera({
             </p>
           )}
 
-          {phase === 'idle' || phase === 'starting' ? (
+          {(phase === 'idle' || phase === 'starting') && (
             <button
               onClick={handleCapture}
               disabled={phase === 'starting'}
               className="btn-primary w-full max-w-xs"
             >
               {phase === 'starting' ? 'Starting…' : '● Capture'}
-            </button>
-          ) : (
-            <button
-              onClick={handleEnd}
-              disabled={phase === 'stopping'}
-              className="w-full max-w-xs rounded-full bg-red-600 px-10 py-4 text-lg font-semibold text-white shadow-[0_10px_40px_-10px_rgba(239,68,68,0.8)] transition-transform duration-200 hover:scale-[1.03] active:scale-[0.98] disabled:opacity-60"
-            >
-              {phase === 'stopping' ? 'Ending…' : '■ End'}
             </button>
           )}
 
