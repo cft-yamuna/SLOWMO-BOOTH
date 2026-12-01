@@ -82,13 +82,11 @@ export const config = {
   // for capture cards; leave blank for ordinary webcams.
   captureVcodec: process.env.CAPTURE_INPUT_VCODEC || '',
 
-  // Slow-motion behaviour. The clip plays normal -> slow -> normal, with all
-  // times measured on the ORIGINAL recording (not the slowed output): the first
-  // `normalHead` seconds stay at normal speed, then a `slowDuration`-second
-  // window is slowed by `slowFactor`, then the rest plays at normal speed.
-  normalHead: Number(process.env.NORMAL_HEAD ?? 0.6), // normal seconds before the slow window
-  slowDuration: Number(process.env.SLOW_DURATION ?? 0.5), // length of the slowed window
+  // Slow window timing in the usable source footage.
+  slowStart: Number(process.env.SLOW_START ?? 3),
+  slowDuration: Number(process.env.SLOW_DURATION ?? 1),
   slowFactor: Number(process.env.SLOW_FACTOR ?? 2), // 2 = half speed
+  soundtrackPath: process.env.SOUNDTRACK_PATH?.trim() || '',
 
   // --- Video encoder --------------------------------------------------------
   // 'libx264'    = CPU software encode; quality controlled by CRF + preset.
@@ -161,17 +159,15 @@ export const config = {
   keepRaw: bool(process.env.KEEP_RAW, false),
 
   // --- Supabase (cloud upload + QR share page) ------------------------------
-  // When SUPABASE_URL + SUPABASE_KEY are set, every finished video is uploaded to
-  // the storage bucket and a small public "watch" page (video preview + download
-  // button) is generated; the booth's QR then points at that page so guests can
-  // grab their clip from any phone, on any network. Leave blank to keep things
-  // local (the QR falls back to the LAN download link).
+  // When SUPABASE_URL + SUPABASE_KEY are set, finished videos are uploaded and
+  // the booth QR opens a public guest page with playback and download.
   //   - The bucket must be PUBLIC (so the public file URLs resolve).
   //   - The key must be allowed to WRITE to it: use the service_role key, or the
   //     anon key together with a Storage policy that allows anonymous inserts.
   supabaseUrl: (process.env.SUPABASE_URL || '').replace(/\/$/, ''),
   supabaseKey: process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY || '',
   supabaseBucket: process.env.SUPABASE_BUCKET || 'SLOWMO-BOOTH',
+  guestWatchUrl: process.env.GUEST_WATCH_URL || 'https://slowmo-booth-guest-video.vercel.app/watch.html',
 
   tmpDir,
 

@@ -1,14 +1,8 @@
 /**
  * Supabase Storage integration.
  *
- * After a video is processed, we upload it to a public storage bucket and also
- * upload a small self-contained "watch" page (HTML) that embeds the video with a
- * download button. The booth's QR code then points at that page, so a guest can
- * scan it and get their clip on any phone, on any network — no LAN, no app.
- *
- * Everything is best-effort: if Supabase isn't configured or an upload fails, we
- * log and return null so the booth keeps working (the QR falls back to the local
- * LAN download link). Uses Node's built-in fetch — no SDK dependency.
+ * Upload finished videos to public storage and link the booth QR to the
+ * separately hosted guest player and download page.
  */
 import fs from 'node:fs';
 import dns from 'node:dns';
@@ -84,17 +78,7 @@ async function uploadObject(remotePath: string, body: Buffer | string, contentTy
   throw lastErr;
 }
 
-/**
- * Upload the finished MP4 to Supabase and return its public URL.
- *
- * The QR points straight at the video: on a phone it plays inline (preview) and
- * the browser's native controls allow save/share (download). We deliberately do
- * NOT host an HTML "watch page" in Storage — Supabase forces text/plain on HTML
- * objects (a security measure), so such a page would show as raw source, not a
- * rendered UI. (A branded page needs a real HTML host or a Supabase Edge Function.)
- *
- * Returns the public video URL (for the QR), or null if disabled/failed.
- */
+/** Upload the MP4 and return both the guest page and public video URLs. */
 export async function publishToSupabase(
   localMp4Path: string,
   _guestName: string,
@@ -102,16 +86,19 @@ export async function publishToSupabase(
 ): Promise<{ shareUrl: string; videoUrl: string } | null> {
   if (!supabaseEnabled()) return null;
   try {
-    const videoPath = `videos/${filename}`;
+    const videoPath = `videos/${encodeURIComponent(filename)}`;
     const mp4 = await fs.promises.readFile(localMp4Path);
     await uploadObject(videoPath, mp4, 'video/mp4');
 
     const videoUrl = publicUrl(videoPath);
-    return { shareUrl: videoUrl, videoUrl };
+    const shareUrl = new URL(config.guestWatchUrl);
+    shareUrl.searchParams.set('player', '2');
+    shareUrl.hash = new URLSearchParams({ video: videoUrl }).toString();
+    return { shareUrl: shareUrl.href, videoUrl };
   } catch (err) {
     const e = err as Error & { cause?: unknown };
     console.warn(
-      '[supabase] upload failed; QR will fall back to the local link.',
+      '[supabase] could not prepare the guest share link.',
       e?.message ?? err,
       e?.cause ?? '',
     );

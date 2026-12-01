@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta name="referrer" content="no-referrer">
+  <title>Your slow-motion video</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #111019; color: #faf8ff; font: 1rem/1.5 system-ui, sans-serif; }
+    main { width: min(100%, 27rem); margin: auto; padding: 1.25rem; text-align: center; }
+    h1 { margin: 0 0 1rem; font-size: clamp(1.5rem, 5vw, 1.9rem); }
+    video { display: block; width: fit-content; max-width: 100%; height: min(58vh, 32rem); aspect-ratio: 9/16; margin: auto; border-radius: 1rem; background: #000; }
+    a { display: block; margin-top: 1rem; border-radius: .75rem; padding: .8rem; background: #dacbff; color: #231444; font-weight: 750; text-decoration: none; }
+    a:focus-visible { outline: 3px solid white; outline-offset: 4px; }
+    p { margin: .75rem 0 0; color: #d1c8e0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Your slow-motion video</h1>
+    <div id="clip" hidden>
+      <video id="video" controls playsinline preload="metadata" aria-label="Your slow-motion video"></video>
+      <a id="download">Download video</a>
+    </div>
+    <p id="status" role="status"></p>
+  </main>
+  <script>
+    const status = document.getElementById('status');
+    const video = document.getElementById('video');
+    const download = document.getElementById('download');
+    const clip = document.getElementById('clip');
+
+    video.addEventListener('error', () => {
+      if (!clip.hidden) {
+        status.textContent = 'The preview could not load. You can still try the download button.';
+      }
+    });
+
+    function showClip() {
+      try {
+        const videoUrl = new URL(new URLSearchParams(location.hash.slice(1)).get('video'));
+        if (videoUrl.protocol !== 'https:' ||
+            !/^[a-z0-9-]+\.supabase\.co$/i.test(videoUrl.host) ||
+            videoUrl.username || videoUrl.password || videoUrl.search || videoUrl.hash ||
+            !/^\/storage\/v1\/object\/public\/[^/]+\/videos\/[^/]+\.mp4$/i.test(videoUrl.pathname)) {
+          throw new Error('Invalid video link');
+        }
+        if (video.getAttribute('src') !== videoUrl.href) {
+          status.textContent = '';
+          video.src = videoUrl.href;
+        }
+        videoUrl.searchParams.set('download', 'slow-motion.mp4');
+        download.href = videoUrl.href;
+        clip.hidden = false;
+      } catch {
+        clip.hidden = true;
+        if (video.hasAttribute('src')) {
+          video.removeAttribute('src');
+          video.load();
+        }
+        download.removeAttribute('href');
+        status.textContent = 'This video link is incomplete. Scan the QR code from the booth again.';
+      }
+    }
+
+    window.addEventListener('hashchange', showClip);
+    showClip();
+  </script>
+</body>
+</html>

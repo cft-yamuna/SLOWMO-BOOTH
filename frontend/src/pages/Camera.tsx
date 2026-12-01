@@ -4,7 +4,7 @@ import { api } from '../api';
 type Phase = 'idle' | 'starting' | 'recording' | 'stopping';
 
 /** Recording auto-stops after this many seconds. */
-const MAX_RECORD_SECONDS = 10;
+const MAX_RECORD_SECONDS = 8;
 
 /**
  * Page 3 — live preview + Capture/End control.

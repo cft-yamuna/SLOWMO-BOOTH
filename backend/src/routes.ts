@@ -100,6 +100,7 @@ router.post('/osc/trigger', async (_req: Request, res: Response) => {
 
 // --- Latest processed video metadata ---------------------------------------
 router.get('/video/latest', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
   const latest = getLatest();
   if (!latest) {
     res.status(404).json({ ok: false, error: 'No processed video yet.' });

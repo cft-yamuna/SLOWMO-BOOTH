@@ -14,6 +14,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from './config.js';
 import { bus } from './bus.js';
+import { createSoundtrack } from './music.js';
 import { publishToSupabase, supabaseEnabled } from './supabase.js';
 
 // ---------------------------------------------------------------------------
@@ -154,8 +155,6 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
   await delay(250);
 
   // Rotate the preview too, so a portrait-mounted camera isn't shown sideways.
-  // Scale by HEIGHT (1080) so portrait previews stay crisp on a tall display;
-  // it's a local stream, so we can afford the extra resolution/quality.
   const rot = rotateFilter();
 
   // Drop the capture card's leading SMPTE color-bar ("no signal") frames so the
@@ -167,14 +166,16 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
   const dropBars = config.trimColorBars
     ? 'signalstats,metadata=mode=select:key=lavfi.signalstats.SATAVG:value=90:function=less,'
     : '';
-  const previewVf = dropBars + (rot ? `${rot},` : '') + 'scale=-2:1080';
+  // Limit the preview rate before filtering and encoding to keep the feed live.
+  const previewVf = 'fps=30,' + dropBars + (rot ? `${rot},` : '') + 'scale=-2:720';
 
   const args = [
-    ...buildInputArgs(),
+    ...buildInputArgs('16M'),
     '-an',
-    '-r', '20', // light framerate for a smooth-enough preview
-    '-vf', previewVf, // rotate (if configured) + scale to keep CPU/bandwidth reasonable
-    '-q:v', '4', // lower = better JPEG quality
+    '-vf', previewVf,
+    '-fps_mode', 'passthrough',
+    '-q:v', '5',
+    '-flush_packets', '1',
     '-f', 'mpjpeg',
     'pipe:1',
   ];
@@ -210,7 +211,7 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
 // Format-specific because dshow / avfoundation / v4l2 all differ.
 // ---------------------------------------------------------------------------
 
-function buildInputArgs(): string[] {
+function buildInputArgs(dshowBufferSize = '256M'): string[] {
   const fmt = config.captureInputFormat;
   const args: string[] = ['-f', fmt];
 
@@ -221,8 +222,7 @@ function buildInputArgs(): string[] {
   if (config.captureVideoSize) args.push('-video_size', config.captureVideoSize);
 
   if (fmt === 'dshow') {
-    // Larger real-time buffer avoids "real-time buffer too full" frame drops.
-    args.push('-rtbufsize', '256M');
+    args.push('-rtbufsize', dshowBufferSize);
     const input = config.captureAudioDevice
       ? `video=${config.captureDevice}:audio=${config.captureAudioDevice}`
       : `video=${config.captureDevice}`;
@@ -313,7 +313,7 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
     ...buildInputArgs(),
     ...videoEncodeArgs('record'),
     '-pix_fmt', 'yuv420p',
-    '-an', // record video only; final output is muted anyway
+    '-an', // record video only; the soundtrack is added after rendering
     rawPath,
   ];
 
@@ -526,14 +526,24 @@ function detectLeadInBars(file: string, duration: number): Promise<number> {
 // segments (very short clips) are dropped so concat never breaks.
 // ---------------------------------------------------------------------------
 
+const MIN_SEGMENT_SECONDS = 0.1;
+
+function slowWindow(duration: number) {
+  const slowStart = Math.max(MIN_SEGMENT_SECONDS, config.slowStart);
+  const slowEnd = Math.min(duration, slowStart + config.slowDuration);
+  const slowLen = slowEnd - slowStart;
+  if (!(slowLen > MIN_SEGMENT_SECONDS)) {
+    return { slowStart: duration, slowEnd: duration, slowLen: 0, hasTail: false };
+  }
+  return { slowStart, slowEnd, slowLen, hasTail: slowEnd < duration };
+}
+
 export function buildSlowMoFilter(duration: number): {
   filter: string;
   expectedDuration: number;
 } {
   const {
     slowFactor,
-    normalHead,
-    slowDuration,
     outputWidth: W,
     outputHeight: H,
     outputFps,
@@ -541,20 +551,10 @@ export function buildSlowMoFilter(duration: number): {
     slowmoStyle,
   } = config;
 
-  // Slow window starts `normalHead` seconds into the ORIGINAL clip and lasts
-  // `slowDuration` seconds; everything before and after plays normal. Clamped so
-  // it stays valid on short clips (where the window would run past the end).
-  const EPS = 0.1;
-  const slowStart = Math.max(0, Math.min(normalHead, duration));
-  const slowEnd = Math.min(duration, slowStart + slowDuration);
-
-  // Segment list, in order. The slow segment is dropped if the clip is too short
-  // to fit one (then it plays entirely at normal speed).
-  const segments: Array<{ start: number; end: number; slow: boolean }> = [];
-  if (slowStart > EPS) segments.push({ start: 0, end: slowStart, slow: false });
-  if (slowEnd - slowStart > EPS) segments.push({ start: slowStart, end: slowEnd, slow: true });
-  if (slowEnd < duration - EPS) segments.push({ start: slowEnd, end: duration, slow: false });
-
+  const { slowStart, slowEnd, slowLen, hasTail } = slowWindow(duration);
+  const segments = [{ start: 0, end: slowStart, slow: false }];
+  if (slowLen > 0) segments.push({ start: slowStart, end: slowEnd, slow: true });
+  if (hasTail) segments.push({ start: slowEnd, end: duration, slow: false });
   const n = segments.length;
 
   // 1) Prep. Optionally rotate a portrait-mounted camera (lossless), then either
@@ -621,7 +621,6 @@ export function buildSlowMoFilter(duration: number): {
   const filter = [prep, split, ...parts, concat].join(';');
 
   // Expected output duration: the slowed section grows by (slowFactor-1)x.
-  const slowLen = slowEnd - slowStart;
   const expectedDuration = duration + slowLen * (slowFactor - 1);
 
   return { filter, expectedDuration };
@@ -824,32 +823,23 @@ function runRife(inDir: string, outDir: string, targetFrames: number): Promise<v
 
 /**
  * Full RIFE slow-mo render:
- *   1. extract the SLOW window's native frames to PNG (prepped to portrait),
+ *   1. extract the SLOW window's frames to PNG at capture resolution,
  *   2. RIFE-interpolate them to the exact frame count the slowed section needs,
- *   3. concat [source head] + [interpolated slow] + [source tail] in one
- *      final GPU encode at outputFps.
+ *   3. apply the output framing and join the sections in a final GPU encode.
  */
 async function processWithRife(rawPath: string, outPath: string, duration: number, leadIn = 0): Promise<void> {
-  const { slowFactor, normalHead, slowDuration, outputFps } = config;
+  const { slowFactor, outputFps } = config;
   // Skip any leading color-bar "no signal" frames. Applied as an input seek to
   // every rawPath input below so the head/tail and the extracted slow window all
   // share the same (post-bars) timeline that `duration` describes.
   const seek = leadIn > 0 ? ['-ss', leadIn.toFixed(3)] : [];
 
-  // Slow window starts `normalHead` seconds into the ORIGINAL clip and lasts
-  // `slowDuration` seconds; everything before and after plays normal.
-  const EPS = 0.1;
-  const slowStart = Math.max(0, Math.min(normalHead, duration));
-  const slowEnd = Math.min(duration, slowStart + slowDuration);
-  const slowLen = slowEnd - slowStart;
-  const hasHead = slowStart > EPS;
-  const hasTail = slowEnd < duration - EPS;
-
+  const { slowStart, slowEnd, slowLen, hasTail } = slowWindow(duration);
   const prep = prepVf();
 
   // Clip too short to fit the slow window — just transcode it at normal speed
   // (no interpolation) so very short captures never fail.
-  if (slowLen <= EPS) {
+  if (slowLen === 0) {
     await runFfmpegSimple([
       '-y',
       ...seek,
@@ -870,15 +860,16 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
   fs.mkdirSync(outDir, { recursive: true });
 
   try {
-    // 1) Extract the slow window's real frames (prepped to portrait), keeping
-    //    their native timing (-fps_mode passthrough = no dup/drop).
+    // Interpolate at capture resolution, then rotate and scale to the output
+    // size in the final encode. Keep the original frames and timestamps here.
     bus.status({ type: 'status', message: 'Preparing frames...', progress: 20 });
     await runFfmpegSimple([
       '-y',
       ...seek,
       '-i', rawPath,
-      '-vf', `${prep},trim=start=${slowStart.toFixed(3)}:end=${slowEnd.toFixed(3)},setpts=PTS-STARTPTS`,
+      '-vf', `trim=start=${slowStart.toFixed(3)}:end=${slowEnd.toFixed(3)},setpts=PTS-STARTPTS`,
       '-fps_mode', 'passthrough',
+      '-compression_level', '1',
       path.join(inDir, '%08d.png'),
     ]);
 
@@ -900,43 +891,27 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
       '-i', slowImgs,
     ];
 
-    if (!hasHead && !hasTail) {
-      // Whole clip is the slow window: just encode the interpolated frames.
-      finalArgs.push(
-        '-r', String(outputFps),
-        ...videoEncodeArgs('output'),
-        '-pix_fmt', 'yuv420p',
-        '-movflags', '+faststart',
-        outPath,
-      );
-    } else {
-      const rawSegs: string[] = [];
-      if (hasHead) rawSegs.push('head');
-      if (hasTail) rawSegs.push('tail');
-
-      const parts: string[] = [];
-      const splitLabels = rawSegs.map((s) => `[${s}0]`).join('');
-      parts.push(`[0:v]${prep},split=${rawSegs.length}${splitLabels}`);
-      if (hasHead) parts.push(`[head0]trim=start=0:end=${slowStart.toFixed(3)},setpts=PTS-STARTPTS[head]`);
-      if (hasTail) parts.push(`[tail0]trim=start=${slowEnd.toFixed(3)},setpts=PTS-STARTPTS[tail]`);
-      parts.push(`[1:v]setpts=PTS-STARTPTS[slow]`);
-
-      const order: string[] = [];
-      if (hasHead) order.push('[head]');
-      order.push('[slow]');
-      if (hasTail) order.push('[tail]');
-      parts.push(`${order.join('')}concat=n=${order.length}:v=1:a=0[out]`);
-
-      finalArgs.push(
-        '-filter_complex', parts.join(';'),
-        '-map', '[out]',
-        '-r', String(outputFps),
-        ...videoEncodeArgs('output'),
-        '-pix_fmt', 'yuv420p',
-        '-movflags', '+faststart',
-        outPath,
-      );
+    const parts = [
+      hasTail ? `[0:v]${prep},split=2[head0][tail0]` : `[0:v]${prep}[head0]`,
+      `[head0]trim=end=${slowStart.toFixed(3)},setpts=PTS-STARTPTS[head]`,
+      `[1:v]${prep},setpts=PTS-STARTPTS[slow]`,
+    ];
+    if (hasTail) {
+      parts.push(`[tail0]trim=start=${slowEnd.toFixed(3)},setpts=PTS-STARTPTS[tail]`);
     }
+    parts.push(hasTail
+      ? '[head][slow][tail]concat=n=3:v=1:a=0[out]'
+      : '[head][slow]concat=n=2:v=1:a=0[out]');
+
+    finalArgs.push(
+      '-filter_complex', parts.join(';'),
+      '-map', '[out]',
+      '-r', String(outputFps),
+      ...videoEncodeArgs('output'),
+      '-pix_fmt', 'yuv420p',
+      '-movflags', '+faststart',
+      outPath,
+    );
 
     await runFfmpegSimple(finalArgs);
   } finally {
@@ -988,6 +963,46 @@ async function uploadToCloud(outPath: string, name: string, outName: string): Pr
   }
 }
 
+async function addSoundtrack(videoPath: string, sourceDuration: number): Promise<void> {
+  const duration = await probeDuration(videoPath);
+  const { slowStart, slowLen } = slowWindow(sourceDuration);
+  const start = Math.min(duration, slowStart);
+  const end = Math.min(duration, start + slowLen * config.slowFactor);
+  const jobDir = await fs.promises.mkdtemp(path.join(config.tmpDir, 'music-'));
+  const generatedPath = path.join(jobDir, 'soundtrack.wav');
+  const mixedPath = path.join(jobDir, 'video.mp4');
+
+  try {
+    const customSoundtrack = config.soundtrackPath;
+    if (!customSoundtrack) {
+      await fs.promises.writeFile(generatedPath, createSoundtrack(duration, start, end));
+    }
+    const audioInput = customSoundtrack
+      ? ['-stream_loop', '-1', '-i', customSoundtrack]
+      : ['-i', generatedPath];
+    const audioFilter = customSoundtrack
+      ? ['-af', `atrim=duration=${duration},loudnorm=I=-14:TP=-1.5:LRA=7,afade=t=out:st=${Math.max(0, duration - 0.3)}:d=${Math.min(0.3, duration)}`]
+      : [];
+    await runFfmpegSimple([
+      '-i', videoPath,
+      ...audioInput,
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-c:v', 'copy',
+      ...audioFilter,
+      '-c:a', 'aac',
+      '-ar', '44100',
+      '-b:a', '128k',
+      '-movflags', '+faststart',
+      mixedPath,
+    ]);
+    await fs.promises.rename(mixedPath, videoPath);
+  } finally {
+    await Promise.allSettled([fs.promises.unlink(generatedPath), fs.promises.unlink(mixedPath)]);
+    await fs.promises.rmdir(jobDir).catch(() => undefined);
+  }
+}
+
 export async function processPipeline(rawPath: string, name: string): Promise<void> {
   const safe = sanitizeName(name) || 'guest';
   const outName = `${safe}_${stamp()}.mp4`;
@@ -1028,7 +1043,12 @@ export async function processPipeline(rawPath: string, name: string): Promise<vo
       await runProcessing(rawPath, outPath, filter, expectedDuration, leadIn);
     }
 
-    bus.status({ type: 'status', message: 'Preparing your masterpiece...', progress: 98 });
+    bus.status({ type: 'status', message: 'Adding music...', progress: 98 });
+    try {
+      await addSoundtrack(outPath, effDuration);
+    } catch (err) {
+      console.warn('[process] could not add music; keeping the rendered video.', err);
+    }
 
     // Mark the video ready and show the Output screen IMMEDIATELY. The Supabase
     // upload runs in the background afterwards so it never delays the loading
