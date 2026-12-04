@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Guest details · Motion Studio</title>
+  <link rel="stylesheet" href="/assets/guest.css?v=4">
+  <script src="/assets/tab.js?v=4" defer></script>
+</head>
+<body class="guest-page">
+  <main class="guest-screen">
+    <div class="guest-visual">
+      <img src="/assets/guest-camera-stage.jpg" alt="" fetchpriority="high">
+      <div class="guest-brand">
+        <span class="guest-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Motion Studio</span>
+      </div>
+    </div>
+    <section class="guest-panel" aria-label="Guest registration">
+      <form class="guest-form" id="guest-form" aria-label="Guest details">
+        <label for="guest-name">
+          Name
+          <input id="guest-name" name="name" type="text" autocomplete="name" maxlength="100" placeholder="Full name" required>
+        </label>
+        <label for="guest-email">
+          Email
+          <input id="guest-email" name="email" type="email" inputmode="email" autocomplete="email" maxlength="254" placeholder="name@example.com" required>
+        </label>
+        <button class="guest-action" id="guest-submit" type="submit">Register</button>
+        <p class="guest-error" id="guest-status" role="alert" hidden></p>
+      </form>
+
+      <div class="guest-confirmation" id="guest-confirmation" hidden>
+        <div class="registered-mark" aria-hidden="true"><i></i></div>
+        <h1 id="guest-confirmation-title" tabindex="-1">Registered</h1>
+        <button class="guest-action" id="guest-next" type="button">Next guest</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

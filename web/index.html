@@ -1,0 +1,128 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Create a motion clip and watch it on a separate display.">
+  <title>Create a clip · Motion Studio</title>
+  <link rel="stylesheet" href="/assets/studio.css?v=5">
+  <script src="/assets/render-monitor.js?v=5" defer></script>
+  <script src="/assets/studio.js?v=5" defer></script>
+</head>
+<body class="tablet-page">
+  <header class="masthead">
+    <div class="masthead-inner">
+      <a class="brand" href="/studio">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Motion Studio</span>
+      </a>
+      <nav class="masthead-nav" aria-label="Screens">
+        <a class="nav-link" href="/tab" target="_blank" rel="noopener">Guest screen</a>
+        <a class="nav-link" href="/output" target="_blank" rel="noopener">Output screen</a>
+      </nav>
+    </div>
+  </header>
+  <main class="workspace">
+    <h1>Create a clip</h1>
+    <div class="editor-grid">
+      <section class="media" aria-label="Video preview">
+        <div class="media-toolbar">
+          <h2 class="media-heading">Source video</h2>
+          <button id="replace-video" class="button button-small" type="button" hidden>Replace video</button>
+        </div>
+        <div class="screen" id="drop-zone">
+          <input id="video-file" type="file" accept="video/*,.mkv,.avi,.m4v,.mts,.m2ts" hidden>
+          <div class="empty-screen" id="empty-screen">
+            <span class="monitor-symbol" aria-hidden="true"><i></i></span>
+            <h2>Add a video</h2>
+            <button id="choose-video" class="button button-on-screen" type="button">Choose video</button>
+            <p>or drop a file here</p>
+          </div>
+          <video id="player" controls playsinline preload="metadata" aria-label="Source video" hidden></video>
+          <div class="render-overlay" id="render-monitor" hidden>
+            <div class="render-readout">
+              <div class="render-motion" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+              <h2 data-render-title role="status">Creating video</h2>
+              <p data-render-style></p>
+              <div class="render-meter" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100">
+                <span class="render-fill"></span>
+              </div>
+              <p class="render-percent" data-render-percent aria-hidden="true"></p>
+            </div>
+          </div>
+        </div>
+        <div class="media-info">
+          <div class="file-info">
+            <strong id="file-name">No video selected</strong>
+            <span id="file-details">MP4, MOV, WebM and more</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings" aria-label="Clip settings">
+        <fieldset id="presets" class="presets">
+          <legend>Motion style</legend>
+          <div class="preset-grid">
+            <label class="preset">
+              <input type="radio" name="style" value="double-slow-mo" checked>
+              <span class="preset-text">
+                <strong>Double Slow-Mo</strong>
+                <span>Two slow beats, normal finish</span>
+              </span>
+            </label>
+            <label class="preset">
+              <input type="radio" name="style" value="speed-ramp">
+              <span class="preset-text">
+                <strong>Speed Ramp</strong>
+                <span>Fast push, smooth slowdown</span>
+              </span>
+            </label>
+            <label class="preset">
+              <input type="radio" name="style" value="freeze-frame">
+              <span class="preset-text">
+                <strong>Freeze Frame</strong>
+                <span>Slow motion into a held frame</span>
+              </span>
+            </label>
+            <label class="preset">
+              <input type="radio" name="style" value="complete-slow-mo">
+              <span class="preset-text">
+                <strong>Complete Slow-Mo</strong>
+                <span>Steady slow motion throughout</span>
+              </span>
+            </label>
+          </div>
+        </fieldset>
+        <details class="source-settings">
+          <summary>Source playback <span id="source-summary">Regular footage</span></summary>
+          <div class="playback-row">
+            <div class="select-wrap">
+              <label for="source-mode" class="sr-only">Source playback</label>
+              <select id="source-mode">
+                <option value="regular">Regular footage</option>
+                <option value="slow">Already slow-mo</option>
+              </select>
+            </div>
+            <label class="factor-wrap" id="factor-wrap" hidden>
+              <span class="sr-only">Original slowdown factor</span>
+              <input id="factor" type="number" min="1" max="30" step="any" value="10">
+              <span aria-hidden="true">×</span>
+            </label>
+          </div>
+        </details>
+        <div class="export-controls">
+          <div class="export-meta">
+          <span>Framed portrait MP4 · 60 fps</span>
+            <span id="estimate"></span>
+          </div>
+          <button id="apply" class="button button-primary" type="button" disabled>Create video</button>
+          <div class="cancel-wrap" id="cancel-wrap" hidden>
+            <button id="cancel" class="button button-small" type="button">Cancel</button>
+          </div>
+          <p class="status" id="status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

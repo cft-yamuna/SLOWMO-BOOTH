@@ -1,0 +1,15 @@
+/data/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.mp4
+*.mov
+*.m4v
+*.webm
+*.mkv
+*.avi
+*.mts
+*.m2ts
+*.wmv
+*.flv

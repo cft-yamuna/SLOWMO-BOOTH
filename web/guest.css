@@ -1,0 +1,139 @@
+:root {
+  color-scheme: light;
+  font-family: Bahnschrift, Aptos, system-ui, sans-serif;
+  --paper: #f8eee3;
+  --ink: #281913;
+  --muted: #6f574c;
+  --line: #9b7767;
+  --red: #a92c22;
+  --red-hover: #862017;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; color: var(--ink); background: #25110f; }
+button, input { font: inherit; }
+button:focus-visible, input:focus-visible { outline: 3px solid var(--red); outline-offset: 3px; }
+
+.guest-screen {
+  display: grid;
+  grid-template-rows: minmax(230px, 1fr) auto;
+  min-height: 100vh;
+  min-height: 100dvh;
+  max-width: 960px;
+  margin-inline: auto;
+  background: var(--paper);
+}
+.guest-visual { min-height: 230px; position: relative; overflow: hidden; background: #5f170f; }
+.guest-visual img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 52% 48%;
+}
+.guest-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  position: absolute;
+  inset: max(22px, env(safe-area-inset-top)) auto auto clamp(22px, 5vw, 47px);
+  color: #fff3e9;
+  font-size: clamp(1.2rem, 2.8vw, 1.65rem);
+  font-weight: 650;
+  letter-spacing: -.035em;
+  text-shadow: 0 1px 5px #2b100a;
+}
+.guest-mark { display: flex; align-items: center; gap: 4px; width: 27px; height: 24px; }
+.guest-mark i { width: 4px; height: 12px; background: #ff9975; transform: skew(-16deg); }
+.guest-mark i:nth-child(2) { height: 20px; }
+.guest-mark i:nth-child(3) { height: 15px; }
+
+.guest-panel {
+  display: grid;
+  place-items: center;
+  min-height: clamp(355px, 38vh, 460px);
+  padding: clamp(24px, 4.6vh, 54px) max(22px, env(safe-area-inset-right))
+           max(clamp(30px, 5.2vh, 62px), env(safe-area-inset-bottom))
+           max(22px, env(safe-area-inset-left));
+  border-top: 4px solid #dc4b32;
+  background: var(--paper);
+}
+.guest-form, .guest-confirmation { width: min(100%, 470px); }
+.guest-form { display: grid; gap: clamp(14px, 2.1vh, 22px); }
+.guest-form label { display: grid; gap: 7px; font-size: 1.08rem; font-weight: 630; }
+.guest-form input {
+  width: 100%;
+  min-width: 0;
+  min-height: clamp(52px, 6vh, 62px);
+  padding: 10px 15px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #fffbf6;
+  color: var(--ink);
+  font-size: 1.08rem;
+  font-weight: 450;
+}
+.guest-form input::placeholder { color: var(--muted); opacity: 1; }
+.guest-action {
+  width: 100%;
+  min-height: clamp(53px, 6vh, 62px);
+  padding: 12px 16px;
+  border: 1px solid var(--red);
+  border-radius: 5px;
+  background: var(--red);
+  color: #fff9f3;
+  font-size: 1.1rem;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background-color 160ms ease;
+}
+.guest-action:hover { background: var(--red-hover); }
+.guest-action:disabled { opacity: .66; cursor: wait; }
+.guest-error { margin: 0; color: var(--red); font-size: .95rem; line-height: 1.4; }
+.guest-confirmation {
+  display: grid;
+  justify-items: center;
+  gap: 19px;
+  padding: 9px 0;
+  text-align: center;
+}
+.guest-confirmation h1 {
+  margin: 0 0 10px;
+  font-size: clamp(2rem, 6vw, 3.05rem);
+  font-weight: 670;
+  letter-spacing: -.05em;
+  outline: none;
+}
+.guest-confirmation h1, .guest-confirmation .guest-action { animation: greeting-in 360ms both; }
+.guest-confirmation .guest-action { animation-delay: 80ms; }
+.registered-mark {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  border: 1px solid #cf7a61;
+  border-radius: 50%;
+  background: #f5d8c8;
+  animation: mark-in 410ms cubic-bezier(.2,.75,.25,1) both;
+}
+.registered-mark i {
+  width: 28px;
+  height: 15px;
+  margin-top: -4px;
+  border: solid var(--red);
+  border-width: 0 0 4px 4px;
+  transform: rotate(-45deg);
+  animation: check-in 290ms 140ms ease-out both;
+}
+@keyframes mark-in { from { opacity: 0; transform: scale(.78); } to { opacity: 1; transform: scale(1); } }
+@keyframes check-in { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
+@keyframes greeting-in { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: translateY(0); } }
+@media (max-height: 700px) {
+  .guest-screen { grid-template-rows: minmax(190px, 1fr) auto; }
+  .guest-visual { min-height: 190px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

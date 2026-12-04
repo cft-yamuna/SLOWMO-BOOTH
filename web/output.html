@@ -1,0 +1,55 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Output screen · Motion Studio</title>
+  <link rel="stylesheet" href="/assets/studio.css?v=5">
+  <script src="/assets/render-monitor.js?v=5" defer></script>
+  <script src="/assets/output.js?v=5" defer></script>
+</head>
+<body class="output-page">
+  <header class="masthead">
+    <div class="masthead-inner">
+      <a class="brand" href="/studio">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Motion Studio</span>
+      </a>
+      <nav class="masthead-nav" aria-label="Screens">
+        <a class="nav-link" href="/tab">Guest screen</a>
+        <a class="nav-link" href="/studio">Back to studio</a>
+      </nav>
+    </div>
+  </header>
+  <main class="output-main">
+    <section class="output-stage" id="output-stage" aria-label="Latest video playback">
+      <div class="output-empty" id="output-empty">
+        <span class="monitor-symbol" aria-hidden="true"><i></i></span>
+        <h1>Waiting for a clip</h1>
+      </div>
+      <video id="output-player" muted autoplay loop controls playsinline preload="auto" aria-label="Latest edited clip" hidden></video>
+      <div class="render-overlay" id="render-monitor" hidden>
+        <div class="render-readout">
+          <div class="render-motion" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <h2 data-render-title role="status">Creating video</h2>
+          <p data-render-style></p>
+          <div class="render-meter" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100">
+            <span class="render-fill"></span>
+          </div>
+          <p class="render-percent" data-render-percent aria-hidden="true"></p>
+        </div>
+      </div>
+    </section>
+    <div class="output-footer">
+      <div role="status" aria-live="polite">
+        <p class="output-style" id="output-style">Output screen</p>
+        <p class="display-status" id="display-status"></p>
+      </div>
+      <div class="display-actions">
+        <a class="button" id="output-download" hidden>Download MP4</a>
+        <button class="button" id="fullscreen" type="button">Fullscreen</button>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
