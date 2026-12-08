@@ -9,14 +9,18 @@
  *     ONLY the middle section of the clip.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createInterface } from 'node:readline';
+import { performance } from 'node:perf_hooks';
+import { finished } from 'node:stream/promises';
 import { config } from './config.js';
 import { bus } from './bus.js';
 import { createSoundtrack } from './music.js';
-import { publishToSupabase, saveVideoRecord, supabaseEnabled, type GuestRegistration } from './supabase.js';
-import { attachGoProInput, detachGoProInput, ensureGoProStream, isGoProCapture } from './gopro.js';
+import { startVideoShare, videoShareStatus, type GuestRegistration, type VideoShare } from './supabase.js';
+import { attachGoProInput, detachGoProInput, ensureGoProStream, GoProBufferOverflowError, isGoProCapture } from './gopro.js';
 
 // ---------------------------------------------------------------------------
 // Paths & small helpers
@@ -137,8 +141,10 @@ export function isRecording() {
 export const PREVIEW_BOUNDARY = 'ffmpeg';
 
 let previewProc: ChildProcess | null = null;
+let previewVersion = 0;
 
 export function stopPreview(): void {
+  previewVersion += 1;
   if (previewProc) {
     const p = previewProc;
     previewProc = null;
@@ -156,6 +162,7 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
 
   // Replace any previous preview and give the device a moment to be released.
   stopPreview();
+  const version = previewVersion;
   await delay(250);
   if (isGoProCapture()) {
     try {
@@ -165,6 +172,10 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
       res.end();
       return;
     }
+  }
+  if (version !== previewVersion || state.active || res.destroyed) {
+    res.end();
+    return;
   }
 
   // Rotate the preview too, so a portrait-mounted camera isn't shown sideways.
@@ -196,7 +207,15 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
 
   const proc = spawn(config.ffmpegPath, args, { stdio: [isGoProCapture() ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
   previewProc = proc;
-  if (isGoProCapture() && proc.stdin) attachGoProInput(proc.stdin);
+  if (isGoProCapture() && proc.stdin) {
+    proc.stdin.on('error', (error) => {
+      if (previewProc !== proc) return;
+      console.warn('[gopro preview]', error.message);
+      stopPreview();
+      res.destroy();
+    });
+    attachGoProInput(proc.stdin, 'preview');
+  }
 
   proc.stdout?.pipe(res);
   proc.stderr?.on('data', () => undefined); // drain
@@ -306,6 +325,7 @@ export async function startRecording(name: string): Promise<{ rawPath: string }>
 
   const safe = sanitizeName(name) || 'guest';
   if (isGoProCapture()) {
+    stopPreview(); // A preview request can arrive while the camera is connecting.
     const rawPath = path.join(rawDir(), `raw_${safe}_${stamp()}.ts`);
     const output = fs.createWriteStream(rawPath);
     state.goProOutput = output;
@@ -313,30 +333,26 @@ export async function startRecording(name: string): Promise<{ rawPath: string }>
     state.rawPath = rawPath;
     state.name = name;
     state.startedAt = Date.now();
-    attachGoProInput(output);
+    output.on('error', (error) => {
+      detachGoProInput(output);
+      console.error('[gopro recording]', error.message);
+    });
     try {
-      await new Promise<void>((resolve, reject) => {
-        output.once('open', () => resolve());
-        output.once('error', reject);
-      });
-      let hasVideo = false;
+      await once(output, 'open');
+      attachGoProInput(output, 'recording');
       for (let i = 0; i < 20; i++) {
         await delay(250);
-        if (output.bytesWritten > 1024) { hasVideo = true; break; }
+        if (output.errored) throw output.errored;
+        if (output.bytesWritten > 1024) return { rawPath };
       }
-      if (!hasVideo) throw new Error('No video arrived from the GoPro Wi-Fi stream. Keep its wireless connection on and retry.');
-      output.on('error', () => {
-        if (state.goProOutput !== output || !state.active || state.stopping) return;
-        detachGoProInput(output);
-        resetRecording();
-        bus.status({ type: 'error', message: 'The camera feed dropped during recording. Please try again.' });
-      });
-      return { rawPath };
+      throw new Error('No video arrived from the GoPro Wi-Fi stream. Keep its wireless connection on and retry.');
     } catch (error) {
       detachGoProInput(output);
+      const closed = finished(output, { cleanup: true }).catch(() => undefined);
       output.destroy();
+      await closed;
+      await fs.promises.unlink(rawPath).catch(() => undefined);
       resetRecording();
-      fs.promises.unlink(rawPath).catch(() => undefined);
       throw error;
     }
   }
@@ -451,14 +467,24 @@ function resetRecording() {
 
 export async function stopRecording(): Promise<{ rawPath: string; name: string }> {
   if (state.active && state.goProOutput && state.rawPath) {
+    if (state.stopping) throw new Error('The recording is already stopping.');
     const output = state.goProOutput;
     const rawPath = state.rawPath;
     const name = state.name;
     state.stopping = true;
     detachGoProInput(output);
-    await new Promise<void>((resolve) => output.end(resolve));
-    resetRecording();
-    return { rawPath, name };
+    try {
+      const completion = finished(output, { cleanup: true });
+      if (!output.destroyed) output.end();
+      await completion;
+      return { rawPath, name };
+    } catch (error) {
+      if (!config.keepRaw) await fs.promises.unlink(rawPath).catch(() => undefined);
+      if (error instanceof GoProBufferOverflowError) throw error;
+      throw new Error('Could not save the GoPro recording. Please try again.', { cause: error });
+    } finally {
+      resetRecording();
+    }
   }
   if (!state.active || !state.proc || !state.rawPath) {
     throw new Error('No active recording to stop.');
@@ -521,7 +547,7 @@ function probeDuration(file: string): Promise<number> {
     proc.stdout.on('data', (d) => (out += d.toString()));
     proc.stderr.on('data', (d) => (err += d.toString()));
     proc.on('error', (e: NodeJS.ErrnoException) => {
-      if (e.code === 'ENOENT') reject(new Error(`ffprobe not found at "${config.ffprobePath}".`));
+      if (e.code === 'ENOENT') reject(new Error(`ffprobe not found at "${config.ffprobePath}". Set FFPROBE_PATH to the full path to ffprobe.`));
       else reject(e);
     });
     proc.on('close', () => {
@@ -555,28 +581,28 @@ function detectLeadInBars(file: string, duration: number): Promise<number> {
 
     const proc = spawn(
       config.ffmpegPath,
-      ['-hide_banner', '-t', String(scan), '-i', file, '-vf', 'signalstats,metadata=print:file=-', '-f', 'null', '-'],
+      ['-hide_banner', '-t', String(scan), '-i', file, '-an', '-vf',
+        'signalstats,metadata=mode=print:key=lavfi.signalstats.SATAVG:file=-:direct=1', '-f', 'null', '-'],
       { stdio: ['ignore', 'pipe', 'ignore'] },
     );
 
-    let out = '';
-    proc.stdout.on('data', (d) => (out += d.toString()));
+    let timestamp = 0;
+    let firstReal: number | undefined;
+    const lines = createInterface({ input: proc.stdout });
+    lines.on('line', (line) => {
+      if (firstReal !== undefined) return;
+      const pts = line.match(/\bpts_time:(\S+)/);
+      if (pts) timestamp = Number(pts[1]);
+      if (line.startsWith('lavfi.signalstats.SATAVG=') && Number(line.split('=')[1]) <= SAT_BARS && Number.isFinite(timestamp)) {
+        firstReal = timestamp;
+        proc.kill();
+      }
+    });
     proc.on('error', () => resolve(0));
     proc.on('close', () => {
-      // Output interleaves "...pts_time:X..." then "lavfi.signalstats.SATAVG=Y".
-      const tokens = out.match(/pts_time:[0-9.]+|SATAVG=[0-9.]+/g) || [];
-      let t = 0;
-      let firstReal = -1;
-      for (const tok of tokens) {
-        if (tok.startsWith('pts_time:')) t = parseFloat(tok.slice(9));
-        else if (parseFloat(tok.slice(7)) <= SAT_BARS) {
-          firstReal = t;
-          break;
-        }
-      }
       // No bars (real footage from the first frame), or bars filled the whole
       // scan window (treat as none rather than risk trimming real content).
-      if (firstReal <= 0.05) return resolve(0);
+      if (firstReal === undefined || firstReal <= 0.05) return resolve(0);
       resolve(Math.min(firstReal, MAX_TRIM));
     });
   });
@@ -748,7 +774,7 @@ function runProcessing(
           if (Number.isFinite(micros)) {
             const seconds = micros / 1_000_000;
             const pct = Math.min(95, 20 + (seconds / expectedDuration) * 75);
-            bus.status({
+            bus.processing({
               type: 'status',
               message: 'Optimizing video quality...',
               progress: Math.round(pct),
@@ -872,9 +898,9 @@ function runRife(inDir: string, outDir: string, targetFrames: number): Promise<v
     // Map produced-frame count onto a 25%→85% progress band.
     const timer = setInterval(() => {
       fs.readdir(outDir, (e, files) => {
-        if (e) return;
+        if (e || proc.exitCode !== null || proc.signalCode !== null) return;
         const pct = Math.min(85, 25 + Math.round((files.length / targetFrames) * 60));
-        bus.status({ type: 'status', message: 'Smoothing slow-motion (AI)...', progress: pct });
+        bus.processing({ type: 'status', message: 'Smoothing slow-motion (AI)...', progress: pct });
       });
     }, 700);
 
@@ -933,7 +959,7 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
   try {
     // Interpolate at capture resolution, then rotate and scale to the output
     // size in the final encode. Keep the original frames and timestamps here.
-    bus.status({ type: 'status', message: 'Preparing frames...', progress: 20 });
+    bus.processing({ type: 'status', message: 'Preparing frames...', progress: 20 });
     await runFfmpegSimple([
       '-y',
       ...seek,
@@ -950,7 +976,7 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
     await runRife(inDir, outDir, targetFrames);
 
     // 3) Stitch head + interpolated slow + tail in one final encode.
-    bus.status({ type: 'status', message: 'Optimizing video quality...', progress: 90 });
+    bus.processing({ type: 'status', message: 'Optimizing video quality...', progress: 90 });
 
     const slowImgs = path.join(outDir, '%08d.png');
     const finalArgs = [
@@ -997,42 +1023,16 @@ async function processWithRife(rawPath: string, outPath: string, duration: numbe
 // errors are reported to clients over the bus instead.
 // ---------------------------------------------------------------------------
 
-export interface ProcessedVideo {
+interface ProcessedVideo {
   filename: string;
   name: string;
   createdAt: number;
-  /** Public Supabase video URL, when cloud sharing is enabled and the upload
-   *  has finished. */
-  shareUrl?: string;
-  /** Cloud-share lifecycle, polled by the Output screen:
-   *   'off'     - Supabase not configured; use the local link.
-   *   'pending' - upload in progress; show "Generating QR…".
-   *   'ready'   - shareUrl is set; show the cloud QR.
-   *   'failed'  - upload failed; fall back to the local link. */
-  shareStatus: 'off' | 'pending' | 'ready' | 'failed';
 }
 
 let latest: ProcessedVideo | null = null;
-export function getLatest(): ProcessedVideo | null {
-  return latest;
-}
-
-/**
- * Background Supabase upload. Runs AFTER the Output screen is already shown, then
- * patches `latest` with the result so the screen's poll can reveal the QR (or
- * fall back to the local link on failure). Only patches if `latest` is still the
- * same video (a newer recording may have superseded it).
- */
-async function uploadToCloud(outPath: string, name: string, outName: string, registration: GuestRegistration | null): Promise<void> {
-  const published = await publishToSupabase(outPath, name, outName);
-  const saved = await saveVideoRecord(outName, name, registration, published?.videoUrl ?? null, published?.shareUrl ?? null);
-  if (latest && latest.filename === outName) {
-    latest = {
-      ...latest,
-      shareUrl: saved ? published?.shareUrl : undefined,
-      shareStatus: saved && published?.shareUrl ? 'ready' : 'failed',
-    };
-  }
+export function getLatest(): (ProcessedVideo & VideoShare) | null {
+  if (!latest) return null;
+  return { ...latest, ...(videoShareStatus(latest.filename) ?? { shareStatus: 'off' }) };
 }
 
 async function addSoundtrack(videoPath: string, sourceDuration: number): Promise<void> {
@@ -1076,12 +1076,13 @@ async function addSoundtrack(videoPath: string, sourceDuration: number): Promise
 }
 
 export async function processPipeline(rawPath: string, name: string, registration: GuestRegistration | null = null): Promise<void> {
+  const startedAt = performance.now();
   const safe = sanitizeName(name) || 'guest';
   const outName = `${safe}_${stamp()}.mp4`;
   const outPath = path.join(videosDir(), outName);
 
   try {
-    bus.status({ type: 'status', message: 'Finalizing recording...', progress: 5 });
+    bus.processing({ type: 'status', message: 'Finalizing recording...', progress: 5 });
 
     const duration = await probeDuration(rawPath);
     if (!Number.isFinite(duration) || duration < 0.4) {
@@ -1099,7 +1100,7 @@ export async function processPipeline(rawPath: string, name: string, registratio
       console.log(`[process] trimming ${leadIn.toFixed(2)}s of leading color bars (no-signal); ${effDuration.toFixed(2)}s of footage remains.`);
     }
 
-    bus.status({ type: 'status', message: 'Applying slow-motion effect...', progress: 15 });
+    bus.processing({ type: 'status', message: 'Applying slow-motion effect...', progress: 15 });
 
     // Prefer the AI (RIFE) path when selected and available; otherwise use the
     // FFmpeg minterpolate/stretch path. RIFE missing -> fall back gracefully.
@@ -1115,7 +1116,7 @@ export async function processPipeline(rawPath: string, name: string, registratio
       await runProcessing(rawPath, outPath, filter, expectedDuration, leadIn);
     }
 
-    bus.status({ type: 'status', message: 'Adding music...', progress: 98 });
+    bus.processing({ type: 'status', message: 'Adding music...', progress: 98 });
     try {
       await addSoundtrack(outPath, effDuration);
     } catch (err) {
@@ -1123,16 +1124,16 @@ export async function processPipeline(rawPath: string, name: string, registratio
     }
 
     // Mark the video ready and show the Output screen IMMEDIATELY. The Supabase
-    // upload runs in the background afterwards so it never delays the loading
-    // screen; the Output screen polls /video/latest and shows the QR once it's up.
+    // upload runs in the background and the Output screen follows its progress.
     latest = {
       filename: outName,
       name,
       createdAt: Date.now(),
-      shareStatus: supabaseEnabled() ? 'pending' : 'off',
     };
+    startVideoShare(outName, outPath, { name, registration });
 
-    bus.status({
+    console.log(`[process] Video ready in ${((performance.now() - startedAt) / 1000).toFixed(1)}s.`);
+    bus.processing({
       type: 'done',
       message: 'Your slow-motion memory is ready.',
       progress: 100,
@@ -1140,13 +1141,10 @@ export async function processPipeline(rawPath: string, name: string, registratio
       name,
     });
 
-    // Fire-and-forget cloud upload — updates `latest` when it finishes/fails.
-    if (supabaseEnabled()) {
-      void uploadToCloud(outPath, name, outName, registration);
-    }
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Processing failed unexpectedly.';
-    bus.status({ type: 'error', message });
+    console.error('[process]', message);
+    bus.processing({ type: 'error', message });
   } finally {
     // Clean up the raw capture regardless of outcome (unless KEEP_RAW is set).
     if (!config.keepRaw) {

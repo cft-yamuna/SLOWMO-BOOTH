@@ -6,11 +6,28 @@
  * rest of the application never needs to change.
  */
 import dotenv from 'dotenv';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 
 dotenv.config();
 
 const platform = process.platform;
+
+function mediaToolPath(tool: 'ffmpeg' | 'ffprobe', override?: string): string {
+  const executable = platform === 'win32' ? `${tool}.exe` : tool;
+  if (override && override !== tool && override !== executable) return override;
+
+  const ffmpeg = process.env.FFMPEG_PATH;
+  if (tool === 'ffprobe' && ffmpeg && path.dirname(ffmpeg) !== '.') {
+    const sibling = path.resolve(path.dirname(ffmpeg), executable);
+    if (existsSync(sibling)) return sibling;
+  }
+  if (platform === 'win32' && process.env.LOCALAPPDATA) {
+    const installed = path.join(process.env.LOCALAPPDATA, 'SlowMoBooth', 'ffmpeg', executable);
+    if (existsSync(installed)) return installed;
+  }
+  return override || tool;
+}
 
 /** Pick a reasonable default capture backend for the host OS. */
 function defaultInputFormat(): string {
@@ -66,8 +83,8 @@ export const config = {
   port: Number(process.env.PORT ?? 4000),
 
   // FFmpeg binaries (override if not on PATH).
-  ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
-  ffprobePath: process.env.FFPROBE_PATH || 'ffprobe',
+  ffmpegPath: mediaToolPath('ffmpeg', process.env.FFMPEG_PATH),
+  ffprobePath: mediaToolPath('ffprobe', process.env.FFPROBE_PATH),
 
   // Capture device — the only thing that differs dev vs prod.
   captureInputFormat: process.env.CAPTURE_INPUT_FORMAT || defaultInputFormat(),

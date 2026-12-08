@@ -20,8 +20,15 @@ export interface StatusEvent {
 }
 
 class Bus extends EventEmitter {
+  latestProcessingStatus: StatusEvent | null = null;
+
   status(event: StatusEvent) {
     this.emit('status', event);
+  }
+
+  processing(event: StatusEvent) {
+    this.latestProcessingStatus = event;
+    this.status(event);
   }
 }
 

@@ -50,6 +50,11 @@ export interface LatestInfo {
   shareStatus?: 'off' | 'pending' | 'ready' | 'failed';
 }
 
+export type VideoShareInfo =
+  | { shareStatus: 'off' | 'failed' }
+  | { shareStatus: 'pending'; uploadPercent?: number }
+  | { shareStatus: 'ready'; shareUrl: string };
+
 export const api = {
   startRecording(name: string) {
     return postJson('/api/record/start', { name });
@@ -78,6 +83,14 @@ export const api = {
     const res = await fetch(`${BACKEND}/api/video/latest`);
     if (!res.ok) throw new Error(`latest failed (${res.status})`);
     return res.json();
+  },
+  async fetchVideoShare(filename: string, signal: AbortSignal): Promise<VideoShareInfo> {
+    const res = await fetch(`${BACKEND}/api/video/share/${encodeURIComponent(filename)}`, { signal, cache: 'no-store' });
+    if (!res.ok) throw new Error(`Share status failed (${res.status})`);
+    return res.json();
+  },
+  retryVideoShare(filename: string): Promise<VideoShareInfo> {
+    return postJson(`/api/video/share/${encodeURIComponent(filename)}`);
   },
   previewUrl() {
     // Cache-buster forces a fresh MJPEG connection each time we show it.

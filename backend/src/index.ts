@@ -31,6 +31,8 @@ wss.on('connection', (socket) => {
   socket.send(JSON.stringify({ type: 'hello', message: 'connected', resetVersion: getResetVersion() }));
   const capture = getTabletCaptureEvent();
   if (capture) socket.send(JSON.stringify(capture));
+  const processing = bus.latestProcessingStatus;
+  if (processing) socket.send(JSON.stringify(processing));
 });
 
 function broadcast(event: StatusEvent) {

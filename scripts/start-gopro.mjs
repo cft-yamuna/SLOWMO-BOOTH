@@ -2,14 +2,19 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { BlockList, isIPv4 } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const requireBackend = createRequire(new URL('../backend/package.json', import.meta.url));
 const workDir = path.join(process.env.LOCALAPPDATA || process.env.TEMP, 'SlowMoBooth', 'GoPro');
 const python = path.join(workDir, 'venv', 'Scripts', 'python.exe');
+const frontendPort = 5173;
+const frontendUrl = `http://localhost:${frontendPort}/`;
 let helper;
 
 function run(program, args, options = {}) {
@@ -20,12 +25,85 @@ function run(program, args, options = {}) {
   });
 }
 
-async function request(url) {
+async function ensureNodeDependencies() {
+  for (const [directory, command] of [['.', 'concurrently'], ['backend', 'tsx'], ['frontend', 'vite']]) {
+    const executable = path.join(root, directory, 'node_modules', '.bin', `${command}.cmd`);
+    if (existsSync(executable)) continue;
+
+    console.log(`Installing missing Node.js dependencies for ${directory === '.' ? 'the booth launcher' : directory}...`);
+    await run('cmd.exe', ['/d', '/c', 'npm.cmd', 'ci', '--include=dev'], {
+      cwd: path.join(root, directory),
+    });
+  }
+}
+
+function printBrowserLinks(cameraHost) {
+  console.log(`\nOpen on this PC: ${frontendUrl}`);
+
+  let foundLanAddress = false;
+  for (const [name, addresses] of Object.entries(networkInterfaces())) {
+    for (const { address, family, internal, cidr } of addresses) {
+      if (family !== 'IPv4' || internal || address.startsWith('169.254.')) continue;
+
+      if (cidr && isIPv4(cameraHost)) {
+        const subnet = new BlockList();
+        subnet.addSubnet(address, Number(cidr.split('/')[1]));
+        if (subnet.check(cameraHost)) continue;
+      }
+
+      foundLanAddress = true;
+      console.log(`\nOn the same network (${name}):`);
+      console.log(`  Open the booth display: http://${address}:${frontendPort}/`);
+      console.log(`  Open tablet registration: http://${address}:${frontendPort}/tab`);
+    }
+  }
+
+  if (!foundLanAddress) {
+    console.log('Connect this PC and the tablet to a shared network to use tablet registration.');
+  }
+  console.log();
+}
+
+async function request(url, read = (response) => response.text()) {
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
-    return response.ok ? await response.text() : null;
+    return response.ok ? await read(response) : null;
   } catch {
     return null;
+  }
+}
+
+async function boothFrontendIsReady() {
+  const html = await request(frontendUrl);
+  return html?.includes('<title>SlowMo Booth</title>') && html.includes('id="root"');
+}
+
+function readBackendHealth(url) {
+  return request(url, (response) => response.json());
+}
+
+async function openBooth(cameraHost) {
+  printBrowserLinks(cameraHost);
+  try {
+    await run('cmd.exe', ['/d', '/c', 'start', frontendUrl]);
+  } catch (error) {
+    console.warn(`Could not open the browser automatically. Open ${frontendUrl} in your browser. ${error.message}`);
+  }
+}
+
+async function openWhenReady(cameraHost, healthUrl, servicesRunning) {
+  const deadline = Date.now() + 30_000;
+  while (servicesRunning() && Date.now() < deadline) {
+    const [frontendReady, health] = await Promise.all([boothFrontendIsReady(), readBackendHealth(healthUrl)]);
+    if (frontendReady && health?.ok && health.capture?.inputFormat === 'gopro' && servicesRunning()) {
+      await openBooth(cameraHost);
+      return;
+    }
+    await delay(500);
+  }
+  if (servicesRunning()) {
+    printBrowserLinks(cameraHost);
+    console.warn('The booth did not become ready in time. Check the frontend and backend messages above.');
   }
 }
 
@@ -93,7 +171,7 @@ async function connectGoPro(cameraStateUrl) {
       console.log('GoPro Wi-Fi is connected.');
       return;
     }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await delay(1000);
   }
   throw new Error(bluetoothConnected
     ? 'Bluetooth connected, but GoPro Wi-Fi did not respond. Keep the camera awake and retry.'
@@ -109,22 +187,39 @@ function closeHelper() {
 }
 
 async function launch() {
+  await ensureNodeDependencies();
   const envSettings = await settings();
   const host = process.env.GOPRO_HOST || envSettings.GOPRO_HOST || '10.5.5.9';
   const port = process.env.PORT || envSettings.PORT || '4000';
-  if (await request(`http://localhost:${port}/api/health`)) {
-    throw new Error('The booth is already running. Close it before starting GoPro mode.');
+  const healthUrl = `http://localhost:${port}/api/health`;
+  const [health, frontendReady] = await Promise.all([readBackendHealth(healthUrl), boothFrontendIsReady()]);
+  const backendReady = health?.ok === true;
+  if (backendReady && health.capture?.inputFormat !== 'gopro') {
+    throw new Error('The booth backend is running in another capture mode. Close it before starting GoPro mode.');
   }
 
-  const cameraStateUrl = `http://${host}:8080/gopro/camera/state`;
-  await connectGoPro(cameraStateUrl);
+  if (backendReady && frontendReady) {
+    await openBooth(host);
+    return;
+  }
 
-  console.log('Starting SlowMo Booth in GoPro mode...');
-  console.log('Laptop: http://localhost:5173/');
-  console.log('Tablet: use the laptop network address with /tab');
-  await run('cmd.exe', ['/d', '/c', 'npm.cmd', 'run', 'dev'], {
+  let devArgs;
+  if (backendReady) {
+    console.log('GoPro backend is already running. Starting the booth frontend...');
+    devArgs = ['dev:frontend', '--', '--strictPort'];
+  } else {
+    await connectGoPro(`http://${host}:8080/gopro/camera/state`);
+    console.log('Starting SlowMo Booth in GoPro mode...');
+    devArgs = [frontendReady ? 'dev:backend' : 'dev:gopro'];
+  }
+
+  let servicesRunning = true;
+  const completion = run('cmd.exe', ['/d', '/c', 'npm.cmd', 'run', ...devArgs], {
     env: { ...process.env, CAPTURE_INPUT_FORMAT: 'gopro', CAPTURE_DEVICE: 'GoPro Wi-Fi' },
+  }).finally(() => {
+    servicesRunning = false;
   });
+  await Promise.all([completion, openWhenReady(host, healthUrl, () => servicesRunning)]);
 }
 
 process.once('SIGINT', closeHelper);

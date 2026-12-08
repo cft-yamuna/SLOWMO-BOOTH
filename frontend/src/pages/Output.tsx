@@ -1,17 +1,7 @@
 import { useEffect, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { api } from '../api';
+import { api, type VideoShareInfo } from '../api';
 
-type QrState =
-  | { kind: 'loading' } // cloud upload still in progress
-  | { kind: 'cloud'; url: string } // public Supabase link ready
-  | { kind: 'failed' }; // upload failed — never show a useless localhost QR
-
-/**
- * Output screen — final processed video (autoplay, muted, loop), a thank-you, a
- * download button, a restart button, and a QR code. The QR shows "Generating…"
- * while the background cloud upload finishes, then reveals the public link.
- */
 export default function Output({
   name,
   filename,
@@ -25,7 +15,10 @@ export default function Output({
 }) {
   const [videoError, setVideoError] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
-  const [qr, setQr] = useState<QrState>({ kind: 'loading' });
+  const [share, setShare] = useState<VideoShareInfo>({ shareStatus: 'pending' });
+  const [shareError, setShareError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [shareAttempt, setShareAttempt] = useState(0);
 
   const playUrl = api.videoFileUrl(filename);
   const downloadUrl = api.downloadUrl(filename);
@@ -33,42 +26,50 @@ export default function Output({
   // known. Either way, give the guest a personalized download filename.
   const downloadName = `${(name || 'slowmo').replace(/[^a-z0-9-_ ]/gi, '').trim() || 'slowmo'}-slowmo.mp4`;
 
-  // Poll the backend for the cloud-share status. The video upload happens in the
-  // background (so it doesn't delay this screen); once it's ready we swap the
-  // "Generating…" placeholder for the real QR. Cloud off/failed -> local link.
   useEffect(() => {
     let active = true;
-    let tries = 0;
+    let request: AbortController | undefined;
+    let timer: number | undefined;
+    setShare({ shareStatus: 'pending' });
 
     const poll = async () => {
-      if (!active) return;
+      const controller = new AbortController();
+      request = controller;
+      const deadline = window.setTimeout(() => controller.abort(), 8_000);
       try {
-        const info = await api.fetchLatest();
-        if (active && info.filename === filename) {
-          if (info.shareStatus === 'ready' && info.shareUrl) {
-            setQr({ kind: 'cloud', url: info.shareUrl });
-            return;
-          }
-          if (info.shareStatus === 'off' || info.shareStatus === 'failed') {
-            setQr({ kind: 'failed' }); // never fall back to a localhost QR
-            return;
-          }
-        }
+        const info = await api.fetchVideoShare(filename, controller.signal);
+        if (!active) return;
+        setShare(info);
+        if (info.shareStatus !== 'pending') return;
       } catch {
-        /* keep polling */
+        // A temporary local connection error can clear while Storage uploads.
+      } finally {
+        window.clearTimeout(deadline);
       }
-      // Safety net: stop waiting after ~120s.
-      if (++tries > 80) {
-        if (active) setQr({ kind: 'failed' });
-        return;
-      }
-      if (active) window.setTimeout(poll, 1500);
+      if (active) timer = window.setTimeout(poll, 1500);
     };
-    poll();
+
+    void poll();
     return () => {
       active = false;
+      request?.abort();
+      window.clearTimeout(timer);
     };
-  }, [filename]);
+  }, [filename, shareAttempt]);
+
+  async function retryShare() {
+    setShareError(null);
+    setRetrying(true);
+    try {
+      const info = await api.retryVideoShare(filename);
+      setShare(info);
+      if (info.shareStatus === 'pending') setShareAttempt((attempt) => attempt + 1);
+    } catch {
+      setShareError('Could not reach the booth. Try again or use Download Video.');
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   return (
     <div className={`flex w-full items-center justify-center p-4 sm:p-8 ${tablet ? 'min-h-full' : 'h-full'}`}>
@@ -105,32 +106,41 @@ export default function Output({
             <p className="mt-3 text-lg text-white/65">Your slow-motion memory is ready.</p>
           </div>
 
-          {/* QR — beside the video. Shows a "Generating…" placeholder until the
-              background cloud upload finishes, then reveals the scannable code. */}
           <div className="flex h-[216px] w-[200px] flex-col items-center justify-center gap-2 rounded-2xl bg-white p-4">
-            {qr.kind === 'loading' && (
-              <>
-                <div className="flex h-[168px] w-[168px] items-center justify-center">
-                  <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-black/15 border-t-black/60" />
-                </div>
-                <span className="text-[11px] text-black/60">Generating QR code…</span>
-              </>
+            {share.shareStatus === 'pending' && (
+              <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-black/65">
+                <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-black/15 border-t-black/60" />
+                <p className="text-sm font-semibold">
+                  Uploading video{share.uploadPercent ? ' ' + share.uploadPercent + '%' : ''}
+                </p>
+                <p className="text-[11px] leading-snug">Your QR will appear when the upload finishes.</p>
+              </div>
             )}
-            {qr.kind === 'cloud' && (
+            {share.shareStatus === 'ready' && (
               <>
-                <QRCodeSVG value={qr.url} size={168} includeMargin={false} />
+                <QRCodeSVG value={share.shareUrl} size={168} includeMargin={false} />
                 <span className="max-w-[176px] text-center text-[11px] text-black/60">
                   Scan to watch &amp; download on your phone
                 </span>
               </>
             )}
-            {qr.kind === 'failed' && (
-              <div className="flex h-[168px] w-[168px] flex-col items-center justify-center gap-2 text-center">
-                <span className="text-3xl">📶</span>
-                <span className="px-2 text-[11px] leading-snug text-black/60">
-                  Couldn't create the share link. Use Download, or try again with a stronger connection.
-                </span>
+            {share.shareStatus === 'failed' && (
+              <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-black/65">
+                <p role={shareError ? 'alert' : 'status'} className="px-2 text-xs leading-snug">
+                  {shareError ?? "Couldn't upload the video. You can retry or download it."}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void retryShare()}
+                  disabled={retrying}
+                  className="rounded-full bg-black/10 px-4 py-2 text-xs font-semibold text-black hover:bg-black/15 disabled:opacity-50"
+                >
+                  {retrying ? 'Connecting…' : 'Retry upload'}
+                </button>
               </div>
+            )}
+            {share.shareStatus === 'off' && (
+              <p className="text-center text-xs text-black/65">Cloud sharing is off. Use Download Video.</p>
             )}
           </div>
 

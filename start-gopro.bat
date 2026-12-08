@@ -2,7 +2,7 @@
 setlocal
 title SlowMo Booth - GoPro
 cd /d "%~dp0"
-echo Connecting to GoPro over Bluetooth and Wi-Fi...
+echo Starting SlowMo Booth in GoPro mode...
 
 where node.exe >nul 2>nul
 if errorlevel 1 (

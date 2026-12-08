@@ -26,13 +26,14 @@ import {
 } from './ffmpeg.js';
 import { triggerRobot } from './osc.js';
 import { bus, type StatusEvent } from './bus.js';
-import type { GuestRegistration } from './supabase.js';
+import { findVideoShare, startVideoShare, type GuestRegistration } from './supabase.js';
 
 export const router = Router();
 const TABLET_RECORD_SECONDS = 8;
 let tabletStopTimer: ReturnType<typeof setTimeout> | null = null;
 let tabletRecording = false;
 let captureStarting = false;
+let captureStopping = false;
 let pendingRegistration: GuestRegistration | null = null;
 let resetVersion = 0;
 let tabletCaptureEvent: StatusEvent | null = null;
@@ -51,18 +52,31 @@ function announceTabletCapture(event: StatusEvent): void {
 }
 
 async function finishRecording() {
+  if (captureStopping) throw new Error('The recording is already stopping.');
+  captureStopping = true;
   if (tabletStopTimer) {
     clearTimeout(tabletStopTimer);
     tabletStopTimer = null;
   }
-  const { rawPath, name } = await stopRecording();
-  if (tabletRecording) {
-    tabletRecording = false;
-    announceTabletCapture({ type: 'capture', message: 'Recording stopped.', recording: false, source: 'tablet', stage: 'stopped', name });
-  }
+  const fromTablet = tabletRecording;
   const registration = pendingRegistration;
-  pendingRegistration = null;
-  void processPipeline(rawPath, name, registration);
+  try {
+    const { rawPath, name } = await stopRecording();
+    if (fromTablet) {
+      announceTabletCapture({ type: 'capture', message: 'Recording stopped.', recording: false, source: 'tablet', stage: 'stopped', name });
+    }
+    void processPipeline(rawPath, name, registration);
+  } catch (error) {
+    if (fromTablet) {
+      const message = error instanceof Error ? error.message : 'Could not save the recording. Please try again.';
+      announceTabletCapture({ type: 'capture', message, recording: false, source: 'tablet', stage: 'failed', name: registration?.name });
+    }
+    throw error;
+  } finally {
+    tabletRecording = false;
+    pendingRegistration = null;
+    captureStopping = false;
+  }
 }
 
 /** Reject path traversal and only allow our generated filenames. */
@@ -114,6 +128,7 @@ router.post('/record/start', async (req: Request, res: Response) => {
       return;
     }
     captureStarting = true;
+    bus.latestProcessingStatus = null;
     if (fromTablet) {
       announceTabletCapture({ type: 'capture', message: 'Get ready to record.', source: 'tablet', stage: 'countdown', countdownEndsAt: Date.now() + 3000, name });
     }
@@ -159,6 +174,7 @@ router.post('/session/reset', (_req, res) => {
     return;
   }
   resetVersion += 1;
+  bus.latestProcessingStatus = null;
   bus.status({ type: 'reset', message: 'Start a new guest.', resetVersion });
   res.json({ ok: true });
 });
@@ -193,6 +209,24 @@ router.get('/video/latest', (_req, res) => {
   }
   res.json({ ok: true, ...latest });
 });
+
+router.route('/video/share/:filename')
+  .all((req, res, next) => {
+    const filePath = safeVideoPath(req.params.filename);
+    res.set('Cache-Control', 'no-store');
+    if (!filePath || !fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+      res.status(404).json({ ok: false, error: 'Video not found.' });
+      return;
+    }
+    res.locals.videoPath = filePath;
+    next();
+  })
+  .get((req, res) => {
+    res.json(findVideoShare(req.params.filename, res.locals.videoPath));
+  })
+  .post((req, res) => {
+    res.json(startVideoShare(req.params.filename, res.locals.videoPath));
+  });
 
 // --- Stream for playback (supports HTTP range requests for seeking) ---------
 router.get('/video/file/:filename', (req, res) => {
