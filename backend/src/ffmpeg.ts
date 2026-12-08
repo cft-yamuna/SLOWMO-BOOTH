@@ -15,7 +15,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { config } from './config.js';
 import { bus } from './bus.js';
 import { createSoundtrack } from './music.js';
-import { publishToSupabase, supabaseEnabled } from './supabase.js';
+import { publishToSupabase, saveVideoRecord, supabaseEnabled, type GuestRegistration } from './supabase.js';
+import { attachGoProInput, detachGoProInput, ensureGoProStream, isGoProCapture } from './gopro.js';
 
 // ---------------------------------------------------------------------------
 // Paths & small helpers
@@ -100,6 +101,7 @@ function rotateFilter(): string {
 interface RecordingState {
   active: boolean;
   proc: ChildProcess | null;
+  goProOutput: fs.WriteStream | null;
   rawPath: string | null;
   name: string;
   startedAt: number | null;
@@ -111,6 +113,7 @@ interface RecordingState {
 const state: RecordingState = {
   active: false,
   proc: null,
+  goProOutput: null,
   rawPath: null,
   name: '',
   startedAt: null,
@@ -139,6 +142,7 @@ export function stopPreview(): void {
   if (previewProc) {
     const p = previewProc;
     previewProc = null;
+    if (p.stdin) detachGoProInput(p.stdin);
     try { p.kill('SIGKILL'); } catch { /* ignore */ }
   }
 }
@@ -153,6 +157,15 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
   // Replace any previous preview and give the device a moment to be released.
   stopPreview();
   await delay(250);
+  if (isGoProCapture()) {
+    try {
+      await ensureGoProStream();
+    } catch (error) {
+      console.warn('[gopro preview]', error);
+      res.end();
+      return;
+    }
+  }
 
   // Rotate the preview too, so a portrait-mounted camera isn't shown sideways.
   const rot = rotateFilter();
@@ -181,26 +194,30 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
   ];
   if (config.verboseFfmpeg) console.log('[ffmpeg preview]', config.ffmpegPath, args.join(' '));
 
-  const proc = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(config.ffmpegPath, args, { stdio: [isGoProCapture() ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
   previewProc = proc;
+  if (isGoProCapture() && proc.stdin) attachGoProInput(proc.stdin);
 
-  proc.stdout.pipe(res);
-  proc.stderr.on('data', () => undefined); // drain
+  proc.stdout?.pipe(res);
+  proc.stderr?.on('data', () => undefined); // drain
 
   proc.on('error', () => {
+    if (proc.stdin) detachGoProInput(proc.stdin);
     if (previewProc === proc) previewProc = null;
     try { res.end(); } catch { /* ignore */ }
   });
   proc.on('close', () => {
+    if (proc.stdin) detachGoProInput(proc.stdin);
     if (previewProc === proc) previewProc = null;
     try { res.end(); } catch { /* ignore */ }
   });
 
   // When the browser closes the connection (navigates away / clears the <img>),
   // tear down this preview — but only if it's still the active one.
-  req.on('close', () => {
+  res.on('close', () => {
     if (previewProc === proc) {
       previewProc = null;
+      if (proc.stdin) detachGoProInput(proc.stdin);
       try { proc.kill('SIGKILL'); } catch { /* ignore */ }
     }
   });
@@ -213,6 +230,12 @@ export async function startPreview(req: IncomingMessage, res: ServerResponse): P
 
 function buildInputArgs(dshowBufferSize = '256M'): string[] {
   const fmt = config.captureInputFormat;
+  if (fmt === 'gopro') {
+    return [
+      '-f', 'mpegts',
+      '-i', 'pipe:0',
+    ];
+  }
   const args: string[] = ['-f', fmt];
 
   // Input options must come BEFORE -i.
@@ -243,6 +266,7 @@ function buildInputArgs(dshowBufferSize = '256M'): string[] {
 
 /** Try to turn a raw FFmpeg stderr dump into a friendly message. */
 function describeDeviceError(stderr: string): string {
+  if (isGoProCapture()) return 'Could not receive video from the GoPro Wi-Fi stream. Check the camera connection and try again.';
   const s = stderr.toLowerCase();
   if (s.includes('could not find video device') || s.includes('no such device') || s.includes('cannot find')) {
     return `Capture device "${config.captureDevice}" was not found. Check the connection and CAPTURE_DEVICE in your .env.`;
@@ -264,7 +288,7 @@ export async function startRecording(name: string): Promise<{ rawPath: string }>
   // Self-heal a stuck state: if we still think we're recording but the ffmpeg
   // process is already gone (crashed, or killed by a dev-server restart), clear
   // it so a fresh Capture works instead of being blocked forever.
-  if (state.active && (!state.proc || state.proc.exitCode !== null || state.proc.killed)) {
+  if (state.active && !state.goProOutput && (!state.proc || state.proc.exitCode !== null || state.proc.killed)) {
     console.warn('[ffmpeg record] stale recording state detected — resetting.');
     resetRecording();
   }
@@ -278,8 +302,44 @@ export async function startRecording(name: string): Promise<{ rawPath: string }>
   // tap; if the device is still briefly busy, the retry loop below covers it.
   stopPreview();
   await delay(200);
+  if (isGoProCapture()) await ensureGoProStream();
 
   const safe = sanitizeName(name) || 'guest';
+  if (isGoProCapture()) {
+    const rawPath = path.join(rawDir(), `raw_${safe}_${stamp()}.ts`);
+    const output = fs.createWriteStream(rawPath);
+    state.goProOutput = output;
+    state.active = true;
+    state.rawPath = rawPath;
+    state.name = name;
+    state.startedAt = Date.now();
+    attachGoProInput(output);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        output.once('open', () => resolve());
+        output.once('error', reject);
+      });
+      let hasVideo = false;
+      for (let i = 0; i < 20; i++) {
+        await delay(250);
+        if (output.bytesWritten > 1024) { hasVideo = true; break; }
+      }
+      if (!hasVideo) throw new Error('No video arrived from the GoPro Wi-Fi stream. Keep its wireless connection on and retry.');
+      output.on('error', () => {
+        if (state.goProOutput !== output || !state.active || state.stopping) return;
+        detachGoProInput(output);
+        resetRecording();
+        bus.status({ type: 'error', message: 'The camera feed dropped during recording. Please try again.' });
+      });
+      return { rawPath };
+    } catch (error) {
+      detachGoProInput(output);
+      output.destroy();
+      resetRecording();
+      fs.promises.unlink(rawPath).catch(() => undefined);
+      throw error;
+    }
+  }
   const rawPath = path.join(rawDir(), `raw_${safe}_${stamp()}.mp4`);
 
   // Exclusive capture devices (HDMI cards / webcams) can briefly report "busy"
@@ -378,6 +438,7 @@ async function attemptStart(rawPath: string, name: string): Promise<void> {
 function resetRecording() {
   state.active = false;
   state.proc = null;
+  state.goProOutput = null;
   state.rawPath = null;
   state.name = '';
   state.startedAt = null;
@@ -389,6 +450,16 @@ function resetRecording() {
 // ---------------------------------------------------------------------------
 
 export async function stopRecording(): Promise<{ rawPath: string; name: string }> {
+  if (state.active && state.goProOutput && state.rawPath) {
+    const output = state.goProOutput;
+    const rawPath = state.rawPath;
+    const name = state.name;
+    state.stopping = true;
+    detachGoProInput(output);
+    await new Promise<void>((resolve) => output.end(resolve));
+    resetRecording();
+    return { rawPath, name };
+  }
   if (!state.active || !state.proc || !state.rawPath) {
     throw new Error('No active recording to stop.');
   }
@@ -952,13 +1023,14 @@ export function getLatest(): ProcessedVideo | null {
  * fall back to the local link on failure). Only patches if `latest` is still the
  * same video (a newer recording may have superseded it).
  */
-async function uploadToCloud(outPath: string, name: string, outName: string): Promise<void> {
+async function uploadToCloud(outPath: string, name: string, outName: string, registration: GuestRegistration | null): Promise<void> {
   const published = await publishToSupabase(outPath, name, outName);
+  const saved = await saveVideoRecord(outName, name, registration, published?.videoUrl ?? null, published?.shareUrl ?? null);
   if (latest && latest.filename === outName) {
     latest = {
       ...latest,
-      shareUrl: published?.shareUrl,
-      shareStatus: published?.shareUrl ? 'ready' : 'failed',
+      shareUrl: saved ? published?.shareUrl : undefined,
+      shareStatus: saved && published?.shareUrl ? 'ready' : 'failed',
     };
   }
 }
@@ -1003,7 +1075,7 @@ async function addSoundtrack(videoPath: string, sourceDuration: number): Promise
   }
 }
 
-export async function processPipeline(rawPath: string, name: string): Promise<void> {
+export async function processPipeline(rawPath: string, name: string, registration: GuestRegistration | null = null): Promise<void> {
   const safe = sanitizeName(name) || 'guest';
   const outName = `${safe}_${stamp()}.mp4`;
   const outPath = path.join(videosDir(), outName);
@@ -1070,7 +1142,7 @@ export async function processPipeline(rawPath: string, name: string): Promise<vo
 
     // Fire-and-forget cloud upload — updates `latest` when it finishes/fails.
     if (supabaseEnabled()) {
-      void uploadToCloud(outPath, name, outName);
+      void uploadToCloud(outPath, name, outName, registration);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Processing failed unexpectedly.';

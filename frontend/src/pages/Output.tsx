@@ -16,18 +16,21 @@ export default function Output({
   name,
   filename,
   onRestart,
+  tablet = false,
 }: {
   name: string;
   filename: string;
-  onRestart: () => void;
+  onRestart: () => Promise<void>;
+  tablet?: boolean;
 }) {
   const [videoError, setVideoError] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
   const [qr, setQr] = useState<QrState>({ kind: 'loading' });
 
   const playUrl = api.videoFileUrl(filename);
   const downloadUrl = api.downloadUrl(filename);
-  // The server file is "guest_<timestamp>.mp4" (recording starts before the name
-  // is known); give the guest a personalized filename on download instead.
+  // Local capture starts before name entry; /tab captures with a name already
+  // known. Either way, give the guest a personalized download filename.
   const downloadName = `${(name || 'slowmo').replace(/[^a-z0-9-_ ]/gi, '').trim() || 'slowmo'}-slowmo.mp4`;
 
   // Poll the backend for the cloud-share status. The video upload happens in the
@@ -68,11 +71,11 @@ export default function Output({
   }, [filename]);
 
   return (
-    <div className="flex h-full w-full items-center justify-center p-4 sm:p-8">
-      <div className="animate-fade-up flex h-full max-h-[94vh] w-full max-w-6xl flex-col items-center justify-center gap-8 lg:flex-row lg:gap-12">
+    <div className={`flex w-full items-center justify-center p-4 sm:p-8 ${tablet ? 'min-h-full' : 'h-full'}`}>
+      <div className={`animate-fade-up flex w-full max-w-6xl flex-col items-center justify-center gap-8 lg:flex-row lg:gap-12 ${tablet ? '' : 'h-full max-h-[94vh]'}`}>
         {/* Portrait video player (9:16) to match the 1080x1920 output, sized by
             screen height. Sits on the LEFT; the details + QR sit to its right. */}
-        <div className="relative h-[60vh] lg:h-[82vh] aspect-[9/16] shrink-0 overflow-hidden rounded-[2rem] border border-white/10 bg-black shadow-2xl">
+        <div className={`relative aspect-[9/16] shrink-0 overflow-hidden rounded-[2rem] border border-white/10 bg-black shadow-2xl ${tablet ? 'h-[48vh] sm:h-[60vh]' : 'h-[60vh] lg:h-[82vh]'}`}>
           {videoError ? (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center text-white/60">
               <span className="mb-3 text-4xl">😕</span>
@@ -136,10 +139,14 @@ export default function Output({
             <a href={downloadUrl} download={downloadName} className="btn-primary">
               ⬇ Download Video
             </a>
-            <button onClick={onRestart} className="btn-ghost">
-              ↻ Create Another Video
+            <button onClick={() => {
+              setResetError(null);
+              void onRestart().catch(() => setResetError('Could not reset both screens. Check the booth connection and try again.'));
+            }} className="btn-ghost">
+              Home
             </button>
           </div>
+          {resetError && <p role="alert" className="text-sm text-red-200">{resetError}</p>}
         </div>
       </div>
     </div>

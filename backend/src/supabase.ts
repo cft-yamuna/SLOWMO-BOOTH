@@ -8,6 +8,13 @@ import fs from 'node:fs';
 import dns from 'node:dns';
 import { config } from './config.js';
 
+export interface GuestRegistration {
+  name: string;
+  email: string;
+  phone: string;
+  registeredAt: string;
+}
+
 // Prefer IPv4 when resolving hostnames. On networks doing NAT64/DNS64 (where the
 // booth PC was seen returning IPv6 `64:ff9b::` addresses), Node/undici can stall
 // on a dead IPv6 path and time out (UND_ERR_CONNECT_TIMEOUT) before falling back
@@ -104,4 +111,50 @@ export async function publishToSupabase(
     );
     return null;
   }
+}
+
+/** Keep the registration and its finished video URL together in one row. */
+export async function saveVideoRecord(
+  filename: string,
+  name: string,
+  registration: GuestRegistration | null,
+  videoUrl: string | null,
+  shareUrl: string | null,
+): Promise<boolean> {
+  if (!supabaseEnabled()) return false;
+  const url = `${config.supabaseUrl}/rest/v1/booth_videos`;
+  const row = {
+    filename,
+    name: registration?.name || name || 'Guest',
+    email: registration?.email ?? null,
+    phone: registration?.phone ?? null,
+    registered_at: registration?.registeredAt ?? null,
+    video_url: videoUrl,
+    share_url: shareUrl,
+  };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.supabaseKey}`,
+          apikey: config.supabaseKey,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify(row),
+      });
+      if (res.ok) return true;
+      const detail = (await res.text()).slice(0, 300);
+      if (res.status < 500 && res.status !== 429) {
+        console.error(`[supabase] Table write ${res.status}: ${detail}`);
+        return false;
+      }
+      console.warn(`[supabase] Table write attempt ${attempt}/3 failed: ${res.status} ${detail}`);
+    } catch (err) {
+      console.warn(`[supabase] Table write attempt ${attempt}/3 failed:`, err);
+    }
+    if (attempt < 3) await delay(1000 * attempt);
+  }
+  return false;
 }

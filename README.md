@@ -23,7 +23,7 @@ DSLR (Canon EOS M50 Mark II)
 
 ## ✨ Features
 
-- Elegant, event-ready fullscreen UI (Welcome → Name → Camera → Processing → Output).
+- Fullscreen booth UI (Camera → Name → Processing → Output).
 - FFmpeg recording from a **configurable** capture device (webcam in dev, HDMI
   capture card in prod) — change one env var, nothing else.
 - **Partial** slow motion: only the middle ~2s is slowed to 2×; the rest stays
@@ -65,7 +65,6 @@ Slowmo-booth/
         ├── types.ts
         ├── hooks/useCameraPreview.ts
         └── pages/
-            ├── Welcome.tsx
             ├── NameEntry.tsx
             ├── Camera.tsx
             ├── Processing.tsx
@@ -135,7 +134,7 @@ cp frontend/.env.example frontend/.env
    - Frontend: <http://localhost:5173>
    - Backend:  <http://localhost:4000/api/health>
 
-4. Walk through: **Start → enter name → Capture → End → watch it render →
+4. Walk through: **Capture → End → enter name → watch it render →
    Download**.
 
 > **Note on the preview:** the browser preview is released the moment you press
@@ -185,6 +184,56 @@ cp frontend/.env.example frontend/.env
 `http://<PC-LAN-IP>:5173` on the device. The **download QR code** also points at
 the LAN URL so guests can grab their video on their phone.
 
+### iPad registration control
+
+Keep the booth display open at `http://<PC-LAN-IP>:5173/` on the laptop. On the
+iPad, open `http://<PC-LAN-IP>:5173/tab` and enter the guest's name, email, and
+phone number. The laptop opens directly on its capture screen. **Start recording**
+on the iPad shows a shared 3, 2, 1 countdown, then starts FFmpeg capture on the
+laptop. Capture stops automatically after 8 seconds, then renders
+and shows the video. The iPad also shows the finished video and its share QR.
+Tap **Home** on either screen to return both devices to the start. Registrations
+are also appended on the laptop at `backend/tmp/registrations.jsonl` (or
+`<TMP_DIR>/registrations.jsonl`).
+
+To save the registration and processed video URL in one Supabase row, run
+[`backend/supabase.sql`](backend/supabase.sql) in the Supabase SQL editor. Set
+`SUPABASE_URL` and a server-only **service_role** `SUPABASE_KEY` in
+`backend/.env`, and use a public Storage bucket named by `SUPABASE_BUCKET`.
+The backend writes to `public.booth_videos` after processing and upload. Each
+row contains the guest name, email, phone, registration time, filename, video
+URL, and share URL. The QR appears once both the upload and table write succeed.
+
+The iPad and laptop need IP connectivity. Put both on the same router or laptop
+hotspot, then use the laptop's LAN IP in the URL (not `localhost`). Allow inbound
+TCP ports 5173 and 4000 through the laptop firewall. If the GoPro uses its own
+Wi-Fi access point, do not rely on it as the shared booth network: GoPro documents
+one Wi-Fi client at a time in AP mode. A separate router/hotspot is the simple
+setup, while the camera feed can still reach the laptop through its capture card.
+If the laptop must stay connected to the GoPro's Wi-Fi for the camera feed, give
+the laptop a second network connection (Ethernet or another Wi-Fi adapter) for
+the iPad/router network.
+
+### GoPro Wi-Fi launcher (Windows)
+
+Run `setup.bat` once on each laptop, then open **Pair Device** on the HERO13
+Black and run `start-gopro.bat` (or the older `start-gopro (2).bat`). The
+launcher installs the Open GoPro SDK in a private Python 3.12 environment on
+its first run. Every launch starts by connecting over Bluetooth, reads the
+camera's Wi-Fi credentials, connects the laptop to the GoPro Wi-Fi, verifies
+the camera API, and starts the booth. Keep the launcher window open while using
+the camera. No laptop-specific
+network name or GoPro password is stored in the project.
+
+This launcher overrides the capture input for its process: the backend records the
+GoPro's MPEG-TS preview stream over UDP port 8554, so no `USB Video` capture
+card is required. Normal `start.bat` still uses the capture device configured in
+`backend/.env`. The GoPro Wi-Fi preview feed is 720p/30 fps on HERO13 Black;
+the slow-motion output is interpolated from that source. A second network
+connection is needed for the tablet and Supabase while the laptop Wi-Fi is on
+the GoPro access point. Allow Node.js to receive UDP port 8554 if Windows
+Firewall prompts for access on the GoPro network.
+
 ---
 
 ## ⚙️ Configuration reference (`backend/.env`)
@@ -215,7 +264,7 @@ the LAN URL so guests can grab their video on their phone.
 
 | Method | Endpoint                      | Description                                  |
 | ------ | ----------------------------- | -------------------------------------------- |
-| POST   | `/api/record/start`           | Start FFmpeg recording (`{ name }`)          |
+| POST   | `/api/record/start`           | Start FFmpeg recording (`{ name }`; `/tab` sends name, email, phone) |
 | POST   | `/api/record/stop`            | Stop recording, begin processing (async)     |
 | GET    | `/api/video/latest`           | Metadata for the latest processed video      |
 | GET    | `/api/video/file/:filename`   | Stream the video for playback (HTTP range)   |

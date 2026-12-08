@@ -81,6 +81,9 @@ export const config = {
   // uncompressed pin is bandwidth-limited to ~5fps at 1080p). Set to "mjpeg"
   // for capture cards; leave blank for ordinary webcams.
   captureVcodec: process.env.CAPTURE_INPUT_VCODEC || '',
+  // HERO13 Black Wi-Fi preview stream (used when CAPTURE_INPUT_FORMAT=gopro).
+  goproHost: process.env.GOPRO_HOST || '10.5.5.9',
+  goproStreamPort: Number(process.env.GOPRO_STREAM_PORT || 8554),
 
   // Slow window timing in the usable source footage.
   slowStart: Number(process.env.SLOW_START ?? 3),
@@ -162,8 +165,7 @@ export const config = {
   // When SUPABASE_URL + SUPABASE_KEY are set, finished videos are uploaded and
   // the booth QR opens a public guest page with playback and download.
   //   - The bucket must be PUBLIC (so the public file URLs resolve).
-  //   - The key must be allowed to WRITE to it: use the service_role key, or the
-  //     anon key together with a Storage policy that allows anonymous inserts.
+  //   - Use a server-only service_role key to write Storage and booth_videos.
   supabaseUrl: (process.env.SUPABASE_URL || '').replace(/\/$/, ''),
   supabaseKey: process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY || '',
   supabaseBucket: process.env.SUPABASE_BUCKET || 'SLOWMO-BOOTH',

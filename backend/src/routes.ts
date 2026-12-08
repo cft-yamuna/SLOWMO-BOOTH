@@ -25,8 +25,45 @@ import {
   PREVIEW_BOUNDARY,
 } from './ffmpeg.js';
 import { triggerRobot } from './osc.js';
+import { bus, type StatusEvent } from './bus.js';
+import type { GuestRegistration } from './supabase.js';
 
 export const router = Router();
+const TABLET_RECORD_SECONDS = 8;
+let tabletStopTimer: ReturnType<typeof setTimeout> | null = null;
+let tabletRecording = false;
+let captureStarting = false;
+let pendingRegistration: GuestRegistration | null = null;
+let resetVersion = 0;
+let tabletCaptureEvent: StatusEvent | null = null;
+
+export function getResetVersion(): number {
+  return resetVersion;
+}
+
+export function getTabletCaptureEvent(): StatusEvent | null {
+  return tabletCaptureEvent;
+}
+
+function announceTabletCapture(event: StatusEvent): void {
+  tabletCaptureEvent = event.stage === 'countdown' || event.stage === 'recording' ? event : null;
+  bus.status(event);
+}
+
+async function finishRecording() {
+  if (tabletStopTimer) {
+    clearTimeout(tabletStopTimer);
+    tabletStopTimer = null;
+  }
+  const { rawPath, name } = await stopRecording();
+  if (tabletRecording) {
+    tabletRecording = false;
+    announceTabletCapture({ type: 'capture', message: 'Recording stopped.', recording: false, source: 'tablet', stage: 'stopped', name });
+  }
+  const registration = pendingRegistration;
+  pendingRegistration = null;
+  void processPipeline(rawPath, name, registration);
+}
 
 /** Reject path traversal and only allow our generated filenames. */
 function safeVideoPath(filename: string): string | null {
@@ -61,29 +98,77 @@ router.get('/preview', (req, res) => {
 
 // --- Start recording -------------------------------------------------------
 router.post('/record/start', async (req: Request, res: Response) => {
+  let fromTablet = false;
+  let name = '';
   try {
-    const name = String(req.body?.name ?? '').trim();
+    name = String(req.body?.name ?? '').trim();
+    const email = String(req.body?.email ?? '').trim();
+    const phone = String(req.body?.phone ?? '').trim();
+    fromTablet = email !== '' || phone !== '';
+    if (fromTablet && (!name || name.length > 40 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\+?[\d\s()-]{7,20}$/.test(phone) || phone.replace(/\D/g, '').length < 7)) {
+      res.status(400).json({ ok: false, error: 'Enter a name, valid email, and phone number.' });
+      return;
+    }
+    if (captureStarting || isRecording()) {
+      res.status(409).json({ ok: false, error: 'A recording is already starting or in progress.' });
+      return;
+    }
+    captureStarting = true;
+    if (fromTablet) {
+      announceTabletCapture({ type: 'capture', message: 'Get ready to record.', source: 'tablet', stage: 'countdown', countdownEndsAt: Date.now() + 3000, name });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3000));
     await startRecording(name);
+    void triggerRobot();
+    let registrationSaved = true;
+    if (fromTablet) {
+      tabletRecording = true;
+      pendingRegistration = { name, email, phone, registeredAt: new Date().toISOString() };
+      try {
+        await fs.promises.mkdir(config.tmpDir, { recursive: true });
+        await fs.promises.appendFile(path.join(config.tmpDir, 'registrations.jsonl'), JSON.stringify(pendingRegistration) + '\n');
+      } catch (err) {
+        registrationSaved = false;
+        console.error('[registration] Could not save guest details:', err);
+      }
+      announceTabletCapture({ type: 'capture', message: 'Recording started.', recording: true, source: 'tablet', stage: 'recording', name });
+      tabletStopTimer = setTimeout(() => {
+        void finishRecording().catch((err) => console.error('[tablet recording] Auto-stop failed:', err));
+      }, TABLET_RECORD_SECONDS * 1000);
+    }
     // Recording is now live — fire the DOBOT robot from here so the trigger
     // doesn't need a second client round-trip (snappier on remote tablets over
     // WiFi). Fire-and-forget + best-effort: never delays the response or blocks
     // recording, and a robot offline is silently ignored.
-    void triggerRobot();
-    res.json({ ok: true, status: 'recording' });
+    res.json({ ok: true, status: 'recording', registrationSaved });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to start recording.';
+    if (fromTablet && captureStarting) {
+      announceTabletCapture({ type: 'capture', message, recording: false, source: 'tablet', stage: 'failed', name });
+    }
     res.status(500).json({ ok: false, error: message });
+  } finally {
+    captureStarting = false;
   }
+});
+
+// --- Return both booth screens to the beginning ----------------------------
+router.post('/session/reset', (_req, res) => {
+  if (captureStarting || isRecording()) {
+    res.status(409).json({ ok: false, error: 'Wait for the recording to finish before going home.' });
+    return;
+  }
+  resetVersion += 1;
+  bus.status({ type: 'reset', message: 'Start a new guest.', resetVersion });
+  res.json({ ok: true });
 });
 
 // --- Stop recording + process (async) --------------------------------------
 router.post('/record/stop', async (_req: Request, res: Response) => {
   try {
-    const { rawPath, name } = await stopRecording();
+    await finishRecording();
     // Respond immediately; progress + completion arrive over WebSocket.
     res.json({ ok: true, status: 'processing' });
-    // Fire-and-forget; processPipeline reports its own errors over the bus.
-    void processPipeline(rawPath, name);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to stop recording.';
     res.status(500).json({ ok: false, error: message });

@@ -54,8 +54,14 @@ export const api = {
   startRecording(name: string) {
     return postJson('/api/record/start', { name });
   },
+  startRegisteredRecording(guest: { name: string; email: string; phone: string }): Promise<{ registrationSaved: boolean }> {
+    return postJson('/api/record/start', guest);
+  },
   stopRecording() {
     return postJson('/api/record/stop');
+  },
+  resetSession() {
+    return postJson('/api/session/reset');
   },
   /** Fire the DOBOT robot's OSC sequence. Best-effort — never throws so it can't
    *  disrupt the capture flow; resolves to false if the robot is unreachable. */

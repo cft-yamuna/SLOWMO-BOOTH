@@ -31,6 +31,18 @@ if errorlevel 1 (
 )
 for /f "delims=" %%v in ('node -v') do echo [OK] Node.js %%v
 
+REM Open GoPro SDK supports Python 3.11 through 3.13. The GoPro launcher
+REM creates a private environment and installs the SDK on its first run.
+py -3.12 --version >nul 2>nul
+if errorlevel 1 (
+  echo [!] Python 3.12 not found - installing for GoPro mode via winget...
+  winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
+  if errorlevel 1 goto FAILED
+  echo [i] Close this window and run setup.bat again so Windows can see Python.
+  pause
+  exit /b 0
+)
+
 REM ---------------------------------------------------------------
 REM  FFmpeg  (required at runtime: ffmpeg + ffprobe)
 REM ---------------------------------------------------------------

@@ -9,7 +9,7 @@ import express from 'express';
 import cors from 'cors';
 import { WebSocketServer, WebSocket } from 'ws';
 import { config } from './config.js';
-import { router } from './routes.js';
+import { router, getResetVersion, getTabletCaptureEvent } from './routes.js';
 import { bus, type StatusEvent } from './bus.js';
 
 const app = express();
@@ -28,7 +28,9 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
 wss.on('connection', (socket) => {
-  socket.send(JSON.stringify({ type: 'hello', message: 'connected' }));
+  socket.send(JSON.stringify({ type: 'hello', message: 'connected', resetVersion: getResetVersion() }));
+  const capture = getTabletCaptureEvent();
+  if (capture) socket.send(JSON.stringify(capture));
 });
 
 function broadcast(event: StatusEvent) {
