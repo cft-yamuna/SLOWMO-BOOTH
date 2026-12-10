@@ -10,7 +10,7 @@ import { Upload } from 'tus-js-client';
 import { config } from './config.js';
 
 export type VideoShare =
-  | { shareStatus: 'off' | 'failed' }
+  | { shareStatus: 'off' | 'failed' | 'queued' }
   | { shareStatus: 'pending'; uploadPercent?: number }
   | { shareStatus: 'ready'; shareUrl: string };
 
@@ -185,8 +185,11 @@ async function uploadVideoShare(filename: string, localMp4Path: string, job: Sha
     job.uploadUrl = undefined;
     job.info = { shareStatus: 'ready', shareUrl: links.shareUrl };
   } catch (error) {
-    console.warn('[supabase] Could not upload the video:', (error as Error).message);
-    job.info = { shareStatus: 'failed' };
+    const status = (error as { originalResponse?: { getStatus(): number } }).originalResponse?.getStatus();
+    // A resumable URL can expire during a long outage. Start a fresh upload next time.
+    if (status === 404 || status === 410) job.uploadUrl = undefined;
+    console.warn('[supabase] Upload attempt stopped; video remains queued locally:', (error as Error).message);
+    job.info = { shareStatus: 'queued' };
   }
 
 }

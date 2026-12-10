@@ -28,7 +28,7 @@ export default function Output({
     const timer = window.setInterval(() => setWaiting(Date.now() - began), 1000);
     return () => window.clearInterval(timer);
   }, [filename]);
-  const emailLater = emailFallback && waiting >= 30_000 && share.shareStatus !== 'ready' && share.shareStatus !== 'off';
+  const shareDelayed = waiting >= 50_000 && share.shareStatus !== 'ready';
 
   const playUrl = api.videoFileUrl(filename);
   const downloadUrl = api.downloadUrl(filename);
@@ -73,7 +73,7 @@ export default function Output({
     try {
       const info = await api.retryVideoShare(filename);
       setShare(info);
-      if (info.shareStatus === 'pending') setShareAttempt((attempt) => attempt + 1);
+      if (info.shareStatus === 'pending' || info.shareStatus === 'queued') setShareAttempt((attempt) => attempt + 1);
     } catch {
       setShareError('Could not reach the booth. Try again or use Download Video.');
     } finally {
@@ -82,11 +82,11 @@ export default function Output({
   }
 
   return (
-    <div className={`flex w-full items-center justify-center p-4 sm:p-8 ${tablet ? 'min-h-full' : 'h-full'}`}>
-      <div className={`animate-fade-up flex w-full max-w-6xl flex-col items-center justify-center gap-8 lg:flex-row lg:gap-12 ${tablet ? '' : 'h-full max-h-[94vh]'}`}>
+    <div className={`flex w-full justify-center p-4 sm:p-8 ${tablet ? 'min-h-full items-center' : 'h-full items-start overflow-y-auto lg:items-center'}`}>
+      <div className={`animate-fade-up flex w-full max-w-6xl flex-col items-center justify-center gap-8 lg:flex-row lg:gap-12 ${tablet ? '' : 'min-h-full lg:h-full lg:max-h-[94vh]'}`}>
         {/* Portrait video player (9:16) to match the 1080x1920 output, sized by
             screen height. Sits on the LEFT; the details + QR sit to its right. */}
-        <div className={`relative aspect-[9/16] shrink-0 overflow-hidden rounded-[2rem] border bg-black shadow-2xl ${tablet ? 'border-blue-100 h-[48vh] sm:h-[60vh]' : 'border-white/10 h-[60vh] lg:h-[82vh]'}`}>
+        <div className={`relative aspect-[9/16] shrink-0 overflow-hidden rounded-[2rem] border bg-black shadow-2xl ${tablet ? 'border-blue-100 h-[48vh] sm:h-[60vh]' : 'border-white/10 h-[42vh] sm:h-[60vh] lg:h-[82vh]'}`}>
           {videoError ? (
             <div className={`flex h-full flex-col items-center justify-center p-6 text-center ${tablet ? 'text-slate-500' : 'text-white/60'}`}>
               <span className="mb-3 text-4xl">😕</span>
@@ -116,15 +116,32 @@ export default function Output({
             <p className={`mt-3 text-lg ${tablet ? 'text-slate-600' : 'text-white/65'}`}>Your slow-motion memory is ready.</p>
           </div>
 
-          <div className={`flex h-[216px] w-[200px] flex-col items-center justify-center gap-2 rounded-2xl bg-white p-4 ${tablet ? 'border border-blue-100 shadow-[0_10px_30px_-15px_rgba(37,99,235,0.4)]' : ''}`}>
-            {emailLater && <p role="status" className="text-center text-sm text-black/65">Your video is saved. We’ll email your link when it’s ready.</p>}
-            {share.shareStatus === 'pending' && !emailLater && (
+          {shareDelayed ? (
+            <div role="status" aria-live="polite" className="max-w-md space-y-3">
+              <p className={`text-2xl font-semibold sm:text-3xl ${tablet ? 'text-slate-900' : 'text-white'}`}>Your video is saved.</p>
+              <p className={`text-lg leading-relaxed sm:text-xl ${tablet ? 'text-slate-600' : 'text-white/80'}`}>
+                {share.shareStatus === 'off'
+                  ? 'Please ask the host for your video, or use Download Video below.'
+                  : emailFallback
+                    ? 'We’ll email your video link as soon as it’s ready.'
+                    : 'Complete registration on the tablet. We’ll email your video link when it’s ready.'}
+              </p>
+            </div>
+          ) : (
+          <div role="group" aria-label="Video sharing" className={`flex h-[216px] w-[200px] flex-col items-center justify-center gap-2 rounded-2xl bg-white p-4 ${tablet ? 'border border-blue-100 shadow-[0_10px_30px_-15px_rgba(37,99,235,0.4)]' : ''}`}>
+            {share.shareStatus === 'pending' && (
               <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-black/65">
                 <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-black/15 border-t-black/60" />
                 <p className="text-sm font-semibold">
                   Uploading video{share.uploadPercent ? ' ' + share.uploadPercent + '%' : ''}
                 </p>
                 <p className="text-[11px] leading-snug">Your QR will appear when the upload finishes.</p>
+              </div>
+            )}
+            {share.shareStatus === 'queued' && (
+              <div role="status" className="space-y-3 text-center text-black/70">
+                <p className="text-base font-semibold">Saved on this booth</p>
+                <p className="text-sm leading-relaxed">Queued for upload. We’ll retry automatically when the connection recovers.</p>
               </div>
             )}
             {share.shareStatus === 'ready' && (
@@ -135,7 +152,7 @@ export default function Output({
                 </span>
               </>
             )}
-            {share.shareStatus === 'failed' && !emailLater && (
+            {share.shareStatus === 'failed' && (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-black/65">
                 <p role={shareError ? 'alert' : 'status'} className="px-2 text-xs leading-snug">
                   {shareError ?? "Couldn't upload the video. You can retry or download it."}
@@ -154,6 +171,7 @@ export default function Output({
               <p className="text-center text-xs text-black/65">Cloud sharing is off. Use Download Video.</p>
             )}
           </div>
+          )}
 
           <div className="flex flex-col items-center gap-3 sm:flex-row lg:items-start">
             {/* Download — a real anchor so the browser saves the file */}

@@ -18,7 +18,7 @@ test('a stalled resumable upload is aborted so it cannot hold the offline queue 
   await new Promise<void>(resolve => server.once('listening', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   Object.assign(process.env, { SUPABASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}`, SUPABASE_KEY: 'local-test-key', SUPABASE_SERVICE_ROLE_KEY: '', TMP_DIR: dir });
-  const { publishToSupabase } = await import('../src/supabase.js');
+  const { publishToSupabase, videoShareStatus } = await import('../src/supabase.js');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const upload = publishToSupabase(file, 'Test', 'test.mp4');
   await started;
@@ -27,6 +27,8 @@ test('a stalled resumable upload is aborted so it cannot hold the offline queue 
   const cutoff = new Promise(resolve => realSetTimeout(() => resolve('still blocked'), 250));
   const result = await Promise.race([upload, cutoff]);
   assert.equal(result, null);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(videoShareStatus('test.mp4')?.shareStatus, 'queued');
 });
 
 test('persisted completed uploads restore the QR after an offline share check failed', async t => {

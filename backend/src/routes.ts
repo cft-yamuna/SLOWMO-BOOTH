@@ -23,10 +23,10 @@ import {
 } from './ffmpeg.js';
 import { triggerRobot } from './osc.js';
 import { bus, type StatusEvent } from './bus.js';
-import { findVideoShare, startVideoShare } from './supabase.js';
+import { findVideoShare, supabaseEnabled } from './supabase.js';
 import { currentCaptureEvent, finishCapture, getCapture, getSession, pendingRenders, registerCapture, resetCapture, startCapture } from './single-session.js';
 import { validateRegistration } from './captures.js';
-import { retryDelivery } from './delivery.js';
+import { deliveryShare, queueDelivery, retryDelivery } from './delivery.js';
 
 export const router = Router();
 let resetVersion = 0;
@@ -136,14 +136,15 @@ router.route('/video/share/:filename')
     next();
   })
   .get((req, res) => {
-    res.json(findVideoShare(req.params.filename, res.locals.videoPath));
+    res.json(deliveryShare(req.params.filename) ?? findVideoShare(req.params.filename, res.locals.videoPath));
   })
   .post((req, res) => {
-    if (retryDelivery(req.params.filename)) {
-      res.json({ shareStatus: 'pending' });
-      return;
+    if (!supabaseEnabled()) { res.json({ shareStatus: 'off' }); return; }
+    if (!retryDelivery(req.params.filename)) {
+      // Legacy local clips join the same queue instead of creating parallel uploads.
+      queueDelivery({ filename: req.params.filename, name: '', email: '', style: 'single', createdAt: Date.now(), registrationComplete: false });
     }
-    res.json(startVideoShare(req.params.filename, res.locals.videoPath));
+    res.json(deliveryShare(req.params.filename) ?? { shareStatus: 'queued' });
   });
 
 // --- Stream for playback (supports HTTP range requests for seeking) ---------

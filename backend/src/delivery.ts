@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { config } from './config.js';
 import { DeliveryQueue, type DeliveryInput } from './delivery-queue.js';
-import { publishToSupabase, recordGuest, supabaseEnabled } from './supabase.js';
+import { publishToSupabase, recordGuest, restoreVideoShare, supabaseEnabled, videoShareStatus, type VideoShare } from './supabase.js';
 
 let queue: DeliveryQueue | null = null;
 let timer: NodeJS.Timeout | null = null;
@@ -10,7 +10,10 @@ export function startDeliveryWorker(notify: (job: DeliveryInput) => void, previo
   if (timer || !supabaseEnabled()) return;
   queue = new DeliveryQueue(path.join(config.tmpDir, 'delivery-jobs.json'), {
     upload: async job => (await publishToSupabase(path.join(config.tmpDir, 'videos', job.filename), job.name, job.filename))?.videoUrl ?? null,
-    sync: job => recordGuest({ ...job, shareUrl: job.shareUrl ?? null }),
+    // A legacy video with no registration must not erase existing cloud guest details.
+    sync: job => !job.captureId && !job.email
+      ? Promise.resolve(true)
+      : recordGuest({ ...job, shareUrl: job.shareUrl ?? null }),
     notify,
   });
   for (const entry of previous) queue.enqueue(entry);
@@ -34,4 +37,13 @@ export function retryDelivery(filename: string): boolean {
   if (!queue?.retry(filename)) return false;
   void queue.tick().catch(error => console.error('[delivery] queue write failed:', error.message));
   return true;
+}
+
+/** Public upload state for a persistent job; no guest details leave the server. */
+export function deliveryShare(filename: string): VideoShare | null {
+  const job = queue?.jobs().find(item => item.filename === filename);
+  if (!job) return null;
+  if (job.shareUrl) restoreVideoShare(filename);
+  const info = videoShareStatus(filename);
+  return info && info.shareStatus !== 'failed' ? info : { shareStatus: 'queued' };
 }

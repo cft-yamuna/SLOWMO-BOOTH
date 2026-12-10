@@ -8,7 +8,7 @@ This is the separate hosted dashboard. The camera booth stays local. Only the de
 - Supabase `cft-supabase`: `slowmo_deliveries.video_url` holds the uploaded link beside guest details (name, email, phone, city, age), capture_id, registration_complete, and email tracking. The `slowmo-video-email` Edge Function sends up to 100 ready records per invocation. A database cron invokes it every minute, including when the dashboard is closed or the booth is off.
 - Private Sites dashboard: server-only Supabase service credentials, no guest or secret data in public assets. Operator APIs require the Sites visitor identity or a server bearer token.
 
-Capture starts recording; after it stops, the entry tablet collects registration while processing/upload run in the background. Register saves details only. The output tablet switches to the email message after 30 seconds. Only registered, ready, unsent delivery records are emailed, including guests who received a QR. Test rows are excluded from production sending and dashboard counts.
+Capture starts recording; after it stops, the entry tablet collects registration while processing/upload run in the background. Register saves details only. The output tablet switches to the email message after 50 seconds. Only registered, ready, unsent delivery records are emailed, including guests who received a QR. Test rows are excluded from production sending and dashboard counts.
 
 ## Email status
 
@@ -44,3 +44,5 @@ The Sites source manifest is `.openai/hosting.json`; build output is `dist/serve
 ## Offline captures
 
 `backend/tmp/captures.json` preserves UUID-linked registration and raw render jobs. The existing disk upload queue is uncapped by the display gallery limit. A 100-video offline backlog remains local, resumes processing/uploads when the backend runs, and syncs details/links as connectivity permits. Uploads are serialized; the hosted sender checks every minute and emails up to 100 eligible rows per batch. Registration and upload may finish in either order. Never email a take without completed registration. Keep local recordings and metadata until the uploads finish.
+
+If a QR is not ready after 50 seconds, the white QR box is removed and a large standalone message explains email delivery. Poor-network upload attempts stay queued locally; the worker retries one file at a time, including recovery from expired resumable-upload URLs.

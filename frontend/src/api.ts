@@ -48,11 +48,11 @@ export interface LatestInfo {
   filename?: string;
   name?: string;
   shareUrl?: string;
-  shareStatus?: 'off' | 'pending' | 'ready' | 'failed';
+  shareStatus?: 'off' | 'pending' | 'queued' | 'ready' | 'failed';
 }
 
 export type VideoShareInfo =
-  | { shareStatus: 'off' | 'failed' }
+  | { shareStatus: 'off' | 'failed' | 'queued' }
   | { shareStatus: 'pending'; uploadPercent?: number }
   | { shareStatus: 'ready'; shareUrl: string };
 
