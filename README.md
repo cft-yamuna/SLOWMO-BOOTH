@@ -365,3 +365,11 @@ Other styles remain available: `blend` (soft motion blur, CPU, fast), `optical`
   `backend/tmp/videos/`.
 - For a permanent install, run the backend with a process manager (e.g. `pm2`)
   and serve the built frontend behind it.
+
+## Capture-first registration and email delivery
+
+This branch keeps the single-screen camera app, GoPro support, soundtrack, and resumable uploads. Open `/` for the camera/display and `/tab` for the tablet. Capture starts recording; registration afterwards saves name, email, phone, city, and age against the take UUID without starting another recording. Processing and cloud upload continue in the background.
+
+The persistent queue and Supabase sender use only `slowmo_deliveries` and the dedicated `slowmo_*` email tables. Registered videos with ready links are emailed automatically by the hosted worker. The private delivery dashboard is a separate project in `dashboard/`; see [dashboard/README.md](dashboard/README.md). A local dashboard preview runs on localhost:4174. Server credentials remain in the ignored root `.env` and are never committed.
+
+Run backend tests with `npm --prefix backend test`, dashboard tests with `npm --prefix dashboard test`, and build both booth apps with `npm run build`. A stalled upload is aborted after two minutes without progress and remains queued for retry. Completed uploads restore their QR links from disk after restarting offline.

@@ -9,13 +9,6 @@ import dns from 'node:dns';
 import { Upload } from 'tus-js-client';
 import { config } from './config.js';
 
-export interface GuestRegistration {
-  name: string;
-  email: string;
-  phone: string;
-  registeredAt: string;
-}
-
 export type VideoShare =
   | { shareStatus: 'off' | 'failed' }
   | { shareStatus: 'pending'; uploadPercent?: number }
@@ -23,8 +16,7 @@ export type VideoShare =
 
 interface ShareJob {
   info: VideoShare;
-  record?: { name: string; registration: GuestRegistration | null };
-  recordWrite?: Promise<boolean>;
+  upload?: Promise<void>;
   uploadUrl?: string;
 }
 
@@ -47,8 +39,6 @@ function publicUrl(remotePath: string): string {
   return `${config.supabaseUrl}/storage/v1/object/public/${encodeURIComponent(config.supabaseBucket)}/${encodedPath}`;
 }
 
-const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 function resumableEndpoint(): string {
   const endpoint = new URL(config.supabaseUrl + '/storage/v1/upload/resumable');
   if (/^[a-z0-9]+\.supabase\.co$/i.test(endpoint.hostname)) {
@@ -62,7 +52,27 @@ async function uploadObject(file: string, remotePath: string, job: ShareJob): Pr
   const stream = fs.createReadStream(file);
   try {
     await new Promise<void>((resolve, reject) => {
-      stream.once('error', reject);
+      let settled = false;
+      let progressTimer: NodeJS.Timeout | undefined;
+      let lastProgress = -1;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(progressTimer);
+        if (error) reject(error); else resolve();
+      };
+      const armDeadline = () => {
+        if (settled) return;
+        clearTimeout(progressTimer);
+        progressTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          // Stop the old request before the durable worker retries this file.
+          const error = new Error('Upload stalled for two minutes; retained for retry.');
+          void upload.abort(false).then(() => reject(error), () => reject(error));
+        }, 120_000);
+      };
+      stream.once('error', finish);
       // The Node client reads and resumes fs.ReadStream byte ranges. Its shared
       // constructor declaration omits this Node-specific input type.
       const source = stream as unknown as ConstructorParameters<typeof Upload>[0];
@@ -84,7 +94,12 @@ async function uploadObject(file: string, remotePath: string, job: ShareJob): Pr
           cacheControl: '3600',
         },
         onUploadUrlAvailable: () => { job.uploadUrl = upload.url ?? undefined; },
+        onBeforeRequest: armDeadline,
+        onProgress: accepted => {
+          if (accepted !== lastProgress) { lastProgress = accepted; armDeadline(); }
+        },
         onChunkComplete: (_chunkSize, accepted, total) => {
+          armDeadline();
           if (total > 0) {
             job.info = { shareStatus: 'pending', uploadPercent: Math.min(99, Math.floor(accepted / total * 100)) };
           }
@@ -93,9 +108,10 @@ async function uploadObject(file: string, remotePath: string, job: ShareJob): Pr
           const status = error.originalResponse?.getStatus();
           return !status || status >= 500 || [408, 409, 423, 429].includes(status);
         },
-        onError: reject,
-        onSuccess: () => resolve(),
+        onError: finish,
+        onSuccess: () => finish(),
       });
+      armDeadline();
       upload.start();
     });
   } finally {
@@ -114,6 +130,11 @@ function videoLinks(filename: string) {
 /** Keep upload state per clip, even after the next guest's video is ready. */
 export function videoShareStatus(filename: string): VideoShare | undefined {
   return shares.get(filename)?.info;
+}
+
+/** A persisted successful upload can restore its QR without another network check. */
+export function restoreVideoShare(filename: string): void {
+  shares.set(filename, { ...shares.get(filename), info: { shareStatus: 'ready', shareUrl: videoLinks(filename).shareUrl } });
 }
 
 /** Recover the link for an earlier recording after the booth restarts. */
@@ -141,19 +162,17 @@ export function findVideoShare(filename: string, localMp4Path: string): VideoSha
   return job.info;
 }
 
-export function startVideoShare(filename: string, localMp4Path: string, record?: ShareJob['record']): VideoShare {
+export function startVideoShare(filename: string, localMp4Path: string): VideoShare {
   if (!supabaseEnabled()) return { shareStatus: 'off' };
   const previous = shares.get(filename);
-  if (previous && previous.info.shareStatus !== 'failed') return previous.info;
+  if (previous && (previous.info.shareStatus === 'ready' || (previous.info.shareStatus === 'pending' && previous.upload))) return previous.info;
 
   const job: ShareJob = {
     info: { shareStatus: 'pending', uploadPercent: 0 },
-    record: record ?? previous?.record,
-    recordWrite: previous?.recordWrite,
     uploadUrl: previous?.uploadUrl,
   };
   shares.set(filename, job);
-  void uploadVideoShare(filename, localMp4Path, job);
+  job.upload = uploadVideoShare(filename, localMp4Path, job);
   return job.info;
 }
 
@@ -170,61 +189,54 @@ async function uploadVideoShare(filename: string, localMp4Path: string, job: Sha
     job.info = { shareStatus: 'failed' };
   }
 
-  // Storage confirms whether the guest video is ready. The registration
-  // uses separate database permissions and has its own retry policy.
-  if (job.record) {
-    const { name, registration } = job.record;
-    if (links) job.record = undefined;
-    job.recordWrite = Promise.resolve(job.recordWrite).then(() =>
-      saveVideoRecord(filename, name, registration, links?.videoUrl ?? null, links?.shareUrl ?? null),
-    );
-    await job.recordWrite;
-  }
 }
 
-/** Keep the registration and its finished video URL together in one row. */
-async function saveVideoRecord(
-  filename: string,
-  name: string,
-  registration: GuestRegistration | null,
-  videoUrl: string | null,
-  shareUrl: string | null,
-): Promise<boolean> {
-  if (!supabaseEnabled()) return false;
-  const url = `${config.supabaseUrl}/rest/v1/booth_videos`;
-  const row = {
-    filename,
-    name: registration?.name || name || 'Guest',
-    email: registration?.email ?? null,
-    phone: registration?.phone ?? null,
-    registered_at: registration?.registeredAt ?? null,
-    video_url: videoUrl,
-    share_url: shareUrl,
-  };
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${config.supabaseKey}`,
-          apikey: config.supabaseKey,
-          'Content-Type': 'application/json',
-          Prefer: 'resolution=merge-duplicates,return=minimal',
-        },
-        body: JSON.stringify(row),
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (res.ok) return true;
-      const detail = (await res.text()).slice(0, 300);
-      if (res.status < 500 && res.status !== 429) {
-        console.error(`[supabase] Table write ${res.status}: ${detail}`);
-        return false;
-      }
-      console.warn(`[supabase] Table write attempt ${attempt}/3 failed: ${res.status} ${detail}`);
-    } catch (err) {
-      console.warn(`[supabase] Table write attempt ${attempt}/3 failed:`, err);
-    }
-    if (attempt < 3) await delay(1000 * attempt);
+/** Await the resumable upload owned by the durable local delivery queue. */
+export async function publishToSupabase(localMp4Path: string, _name: string, filename: string): Promise<{ shareUrl: string; videoUrl: string } | null> {
+  if (!supabaseEnabled()) return null;
+  startVideoShare(filename, localMp4Path);
+  const job = shares.get(filename)!;
+  await job.upload;
+  return job.info.shareStatus === 'ready' ? videoLinks(filename) : null;
+}
+
+/** Upsert booth metadata in the dedicated delivery table; preserve email state. */
+export async function recordGuest(row: {
+  captureId?: string;
+  phone?: string;
+  city?: string;
+  age?: number | null;
+  registrationComplete?: boolean;
+  name: string;
+  email: string;
+  style: string | null;
+  filename: string;
+  shareUrl: string | null;
+  createdAt: number;
+}): Promise<boolean> {
+  if (!config.supabaseServiceKey) return false;
+  try {
+    const res = await fetch(`${config.supabaseUrl}/rest/v1/rpc/${row.captureId ? 'slowmo_sync_capture' : 'slowmo_sync_video'}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.supabaseServiceKey}`,
+        apikey: config.supabaseServiceKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...(row.captureId ? { p_capture_id: row.captureId, p_phone: row.phone ?? '', p_city: row.city ?? '', p_age: row.age ?? null, p_registration_complete: row.registrationComplete ?? false } : {}),
+        p_name: row.name,
+        p_email: row.email,
+        p_style: row.style,
+        p_filename: row.filename,
+        p_video_url: row.shareUrl,
+        p_created_at: new Date(row.createdAt).toISOString(),
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) console.warn(`[delivery] metadata sync failed (${res.status}); retained for retry`);
+    return res.ok;
+  } catch {
+    return false;
   }
-  return false;
 }

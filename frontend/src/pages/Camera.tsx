@@ -158,7 +158,7 @@ export default function Camera({
       // The DOBOT robot is fired by the BACKEND the moment recording starts (see
       // /api/record/start) — keeping it server-side avoids a second client round-
       // trip, so it stays snappy on remote tablets over WiFi.
-      await api.startRecording('');
+      await api.startRecording();
       setCountdownUntil(null);
       setElapsed(0);
       setPhase('recording');

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Step } from './types';
-import NameEntry from './pages/NameEntry';
 import Camera from './pages/Camera';
 import Processing from './pages/Processing';
 import Output from './pages/Output';
@@ -23,15 +22,22 @@ export default function App() {
   const isTablet = window.location.pathname.replace(/\/$/, '') === '/tab';
   const [step, setStep] = useState<Step>('camera');
   const [name, setName] = useState('');
+  const [registered, setRegistered] = useState(false);
+  const [captureId, setCaptureId] = useState<string | null>(null);
+  const captureIdRef = useRef(captureId);
+  captureIdRef.current = captureId;
   const [remoteStage, setRemoteStage] = useState<'countdown' | 'recording' | null>(null);
   const [countdownEndsAt, setCountdownEndsAt] = useState<number | null>(null);
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const resetVersionRef = useRef<number | null>(null);
-  const proc = useProcessing();
+  const proc = useProcessing(captureId);
 
   const restart = useCallback(() => {
     proc.reset();
     setName('');
+    setRegistered(false);
+    setCaptureId(null);
+    captureIdRef.current = null;
     setRemoteStage(null);
     setCountdownEndsAt(null);
     setRemoteError(null);
@@ -59,8 +65,14 @@ export default function App() {
             resetVersionRef.current = version;
             return;
           }
-          if (data.type !== 'capture' || data.source !== 'tablet') return;
+          if (data.type === 'registered') {
+            if (data.captureId === captureIdRef.current) { setName(data.name || 'Guest'); setRegistered(true); }
+            return;
+          }
+          if (data.type !== 'capture') return;
+          if (data.captureId) { captureIdRef.current = data.captureId; setCaptureId(data.captureId); }
           if (data.stage === 'countdown') {
+            setRegistered(false);
             proc.reset();
             setName(data.name || 'Guest');
             setRemoteError(null);
@@ -75,8 +87,8 @@ export default function App() {
             setStep('camera');
           } else if (data.stage === 'stopped') {
             setRemoteStage(null);
-            proc.start();
-            setStep('processing');
+            proc.start(data.captureId);
+            setStep(data.source === 'camera' ? 'name' : 'processing');
           } else if (data.stage === 'failed') {
             setRemoteStage(null);
             setCountdownEndsAt(null);
@@ -114,16 +126,18 @@ export default function App() {
           countdownEndsAt={countdownEndsAt}
           remoteError={remoteError}
           onCaptured={() => {
-            proc.start();    // kick off the background render...
+            proc.start(captureId ?? undefined);
             setStep('name'); // ...and let the guest type while it runs
           }}
         />
       )}
 
       {step === 'name' && (
-        <NameEntry
-          onContinue={(value) => {
+        <TabletRegistration
+          onRegistered={(value) => {
+            if (captureIdRef.current !== captureId) return;
             setName(value);
+            setRegistered(true);
             // Skip the wait entirely if the render already finished.
             setStep(proc.status === 'done' && proc.filename ? 'output' : 'processing');
           }}
@@ -142,7 +156,7 @@ export default function App() {
       )}
 
       {step === 'output' && proc.filename && (
-        <Output name={name} filename={proc.filename} onRestart={home} />
+        <Output name={name} filename={proc.filename} onRestart={home} emailFallback={registered} />
       )}
       </>}
     </div>

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light"><title>Slowmo Booth · Video delivery</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
+<body>
+  <header class="site-header"><a class="wordmark" href="/">Slowmo Booth</a><span>Video delivery</span><span class="private-label">Private dashboard</span></header>
+  <main>
+    <div class="heading"><div><h1>Video delivery</h1><p>Uploads and email delivery for this booth.</p></div><button type="button" id="refresh">Refresh</button></div>
+    <dl class="totals" aria-label="Delivery totals">
+      <div><dt>Total videos</dt><dd id="total">—</dd></div>
+      <div><dt>Awaiting upload</dt><dd id="upload_pending">—</dd></div>
+      <div><dt>Email pending</dt><dd id="pending">—</dd></div>
+      <div><dt>Sending</dt><dd id="sending">—</dd></div>
+      <div><dt>Sent</dt><dd id="sent">—</dd></div>
+      <div><dt>Delivered</dt><dd id="delivered">—</dd></div>
+      <div><dt>Failed / bounced</dt><dd id="failed">—</dd></div>
+      <div><dt>Needs review</dt><dd id="review">—</dd></div>
+    </dl>
+    <p class="explanation">“Sent” means accepted by Resend. “Delivered” means the receiving mail server accepted it.</p>
+    <section aria-labelledby="records-heading">
+      <div class="section-heading"><h2 id="records-heading">Guest videos</h2><div class="actions"><button id="retry" type="button">Retry failed batches</button><button id="process" class="primary" type="button">Send pending</button></div></div>
+      <form id="filters" class="filters" role="search"><label class="search-label">Search guests<input id="search" type="search" placeholder="Name or email" maxlength="120" autocomplete="off"></label><label>Status<select id="status"><option value="all">All statuses</option><option value="upload_pending">Awaiting upload</option><option value="registration_pending">Awaiting registration</option><option value="pending">Email pending</option><option value="sending">Sending / retrying</option><option value="sent">Sent</option><option value="delivered">Delivered</option><option value="failed">Failed</option><option value="bounced">Bounced</option><option value="complained">Complained</option><option value="review">Needs review</option></select></label><button type="submit">Search</button></form>
+      <p id="message" class="message" role="status" aria-live="polite">Loading delivery records…</p>
+      <div class="table-scroll"><table><caption class="sr-only">Guest videos and email delivery status</caption><thead><tr><th scope="col">Guest</th><th scope="col">Recorded</th><th scope="col">Video</th><th scope="col">Email status</th><th scope="col">Sent at</th><th scope="col">Details</th></tr></thead><tbody id="records"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody></table></div>
+      <div class="pagination"><span id="result-count">—</span><div><button id="previous" type="button" disabled>Previous</button><button id="next" type="button" disabled>Next</button></div></div>
+    </section>
+    <footer><span id="updated">Waiting for the first refresh</span><span>Refreshes every 15 seconds · Times shown in your timezone</span></footer>
+  </main>
+</body>
+</html>

@@ -7,11 +7,13 @@ export default function Output({
   filename,
   onRestart,
   tablet = false,
+  emailFallback = false,
 }: {
   name: string;
   filename: string;
   onRestart: () => Promise<void>;
   tablet?: boolean;
+  emailFallback?: boolean;
 }) {
   const [videoError, setVideoError] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
@@ -19,6 +21,14 @@ export default function Output({
   const [shareError, setShareError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [shareAttempt, setShareAttempt] = useState(0);
+  const [waiting, setWaiting] = useState(0);
+  useEffect(() => {
+    const began = Date.now();
+    setWaiting(0);
+    const timer = window.setInterval(() => setWaiting(Date.now() - began), 1000);
+    return () => window.clearInterval(timer);
+  }, [filename]);
+  const emailLater = emailFallback && waiting >= 30_000 && share.shareStatus !== 'ready' && share.shareStatus !== 'off';
 
   const playUrl = api.videoFileUrl(filename);
   const downloadUrl = api.downloadUrl(filename);
@@ -40,7 +50,7 @@ export default function Output({
         const info = await api.fetchVideoShare(filename, controller.signal);
         if (!active) return;
         setShare(info);
-        if (info.shareStatus !== 'pending') return;
+        if (info.shareStatus === 'ready' || info.shareStatus === 'off') return;
       } catch {
         // A temporary local connection error can clear while Storage uploads.
       } finally {
@@ -107,7 +117,8 @@ export default function Output({
           </div>
 
           <div className={`flex h-[216px] w-[200px] flex-col items-center justify-center gap-2 rounded-2xl bg-white p-4 ${tablet ? 'border border-blue-100 shadow-[0_10px_30px_-15px_rgba(37,99,235,0.4)]' : ''}`}>
-            {share.shareStatus === 'pending' && (
+            {emailLater && <p role="status" className="text-center text-sm text-black/65">Your video is saved. We’ll email your link when it’s ready.</p>}
+            {share.shareStatus === 'pending' && !emailLater && (
               <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-black/65">
                 <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-black/15 border-t-black/60" />
                 <p className="text-sm font-semibold">
@@ -124,7 +135,7 @@ export default function Output({
                 </span>
               </>
             )}
-            {share.shareStatus === 'failed' && (
+            {share.shareStatus === 'failed' && !emailLater && (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-black/65">
                 <p role={shareError ? 'alert' : 'status'} className="px-2 text-xs leading-snug">
                   {shareError ?? "Couldn't upload the video. You can retry or download it."}

@@ -1,186 +1,84 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, WS_URL } from '../api';
-import type { StatusEvent } from '../types';
-import Output from './Output';
+import type { SessionSnapshot } from '../types';
 
-type Phase = 'ready' | 'countdown' | 'recording' | 'processing' | 'finished';
-
-export default function TabletRegistration() {
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [phone, setPhone] = useState('');
-  const [phase, setPhase] = useState<Phase>('ready');
+/** /tab controls Capture first and saves registration for that UUID afterwards. */
+export default function TabletRegistration({ onRegistered }: { onRegistered?: (name: string) => void }) {
+  const [session, setSession] = useState<SessionSnapshot | null>(null);
+  const [fields, setFields] = useState({ name: '', email: '', phone: '', city: '', age: '' });
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [warning, setWarning] = useState<string | null>(null);
-  const [filename, setFilename] = useState<string | null>(null);
-  const [countdownEndsAt, setCountdownEndsAt] = useState<number | null>(null);
-  const [countdown, setCountdown] = useState<number | null>(null);
-  const activeRef = useRef(false);
-  const resetVersionRef = useRef<number | null>(null);
-  const previousFilenameRef = useRef<string | null>(null);
-
-  const clear = useCallback(() => {
-    activeRef.current = false;
-    previousFilenameRef.current = null;
-    setName('');
-    setEmail('');
-    setPhone('');
-    setFilename(null);
-    setCountdownEndsAt(null);
-    setError(null);
-    setWarning(null);
-    setPhase('ready');
-  }, []);
-
-  async function home() {
-    await api.resetSession();
-    clear();
-  }
+  const [now, setNow] = useState(Date.now());
+  const phase = session?.phase ?? 'idle';
+  const refresh = useCallback(() => api.fetchSession().then(setSession).catch(() => {}), []);
 
   useEffect(() => {
-    let ws: WebSocket;
-    let retry: number | undefined;
-    let closed = false;
+    let closed = false, retry: number | undefined;
+    let socket: WebSocket;
     const connect = () => {
-      ws = new WebSocket(WS_URL);
-      ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data) as StatusEvent;
-          if (data.type === 'hello' || data.type === 'reset') {
-            const version = data.resetVersion ?? 0;
-            if (data.type === 'reset' || (resetVersionRef.current !== null && version !== resetVersionRef.current)) clear();
-            resetVersionRef.current = version;
-            return;
-          }
-          if (!activeRef.current) return;
-          if (data.type === 'capture' && data.source === 'tablet') {
-            if (data.stage === 'countdown') {
-              setCountdownEndsAt(data.countdownEndsAt ?? Date.now() + 3000);
-              setPhase('countdown');
-            } else if (data.stage === 'recording') {
-              setCountdownEndsAt(null);
-              setPhase('recording');
-            } else if (data.stage === 'stopped') {
-              setPhase('processing');
-            } else if (data.stage === 'failed') {
-              activeRef.current = false;
-              setCountdownEndsAt(null);
-              setError(data.message);
-              setPhase('ready');
-            }
-          } else if (data.type === 'done' && data.filename) {
-            setFilename(data.filename);
-            setPhase('finished');
-          } else if (data.type === 'error') {
-            setError(data.message || 'Processing failed.');
-            setPhase('finished');
-          }
-        } catch { /* ignore malformed events */ }
-      };
-      ws.onclose = () => {
-        if (!closed) retry = window.setTimeout(connect, 1500);
-      };
+      socket = new WebSocket(WS_URL);
+      socket.onmessage = () => void refresh();
+      socket.onclose = () => { if (!closed) retry = window.setTimeout(connect, 1500); };
     };
-    connect();
-    return () => {
-      closed = true;
-      if (retry !== undefined) window.clearTimeout(retry);
-      ws.close();
-    };
-  }, [clear]);
+    void refresh(); connect();
+    const poll = window.setInterval(() => { setNow(Date.now()); void refresh(); }, 1000);
+    return () => { closed = true; window.clearInterval(poll); window.clearTimeout(retry); socket?.close(); };
+  }, [refresh]);
 
-  useEffect(() => {
-    if (countdownEndsAt === null) {
-      setCountdown(null);
-      return;
-    }
-    const tick = () => setCountdown(Math.max(0, Math.ceil((countdownEndsAt - Date.now()) / 1000)));
-    tick();
-    const timer = window.setInterval(tick, 100);
-    return () => window.clearInterval(timer);
-  }, [countdownEndsAt]);
+  useEffect(() => { setFields({ name: '', email: '', phone: '', city: '', age: '' }); }, [session?.captureId]);
 
-  useEffect(() => {
-    if (phase !== 'recording' && phase !== 'processing') return;
-    const timer = window.setInterval(async () => {
-      if (!activeRef.current) return;
-      try {
-        const latest = await api.fetchLatest();
-        if (activeRef.current && latest.filename && latest.filename !== previousFilenameRef.current) {
-          setFilename(latest.filename);
-          setPhase('finished');
-        }
-      } catch { /* WebSocket remains the primary signal. */ }
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [phase]);
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (phase !== 'ready') return;
-    setError(null);
-    setWarning(null);
-    try {
-      previousFilenameRef.current = (await api.fetchLatest().catch(() => null))?.filename ?? null;
-      activeRef.current = true;
-      setCountdownEndsAt(Date.now() + 3000);
-      setPhase('countdown');
-      const result = await api.startRegisteredRecording({ name: name.trim(), email: email.trim(), phone: phone.trim() });
-      setCountdownEndsAt(null);
-      if (!result.registrationSaved) setWarning('Recording started, but guest details could not be saved on the laptop. Please note them down.');
-      setPhase('recording');
-    } catch (err) {
-      activeRef.current = false;
-      setCountdownEndsAt(null);
-      setError(err instanceof Error ? err.message : 'Could not start recording.');
-      setPhase('ready');
-    }
+  async function capture() {
+    if (busy || phase !== 'idle') return;
+    setBusy(true); setError(null); setSaved(false);
+    try { const result = await api.capture(); setSession(result.session); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Could not start recording.'); }
+    finally { setBusy(false); void refresh(); }
   }
-
+  async function register(event: FormEvent) {
+    event.preventDefault();
+    if (busy || !session?.captureId || phase !== 'registering') return;
+    setBusy(true); setError(null);
+    try {
+      const result = await api.registerCapture(session.captureId, { ...fields, age: Number(fields.age) });
+      setSaved(true); setSession(result.session); onRegistered?.(fields.name.trim());
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not save registration.'); }
+    finally { setBusy(false); }
+  }
+  const definitions = [
+    { key: 'name', label: 'Name', type: 'text', length: 60 },
+    { key: 'email', label: 'Email', type: 'email', length: 254 },
+    { key: 'phone', label: 'Phone number', type: 'tel', length: 32 },
+    { key: 'city', label: 'City', type: 'text', length: 80 },
+    { key: 'age', label: 'Age', type: 'number', length: 3 },
+  ] as const;
   return (
     <div className="theme-reg flex min-h-full w-full items-center justify-center overflow-y-auto px-4 py-8 sm:px-8">
-      {phase === 'finished' && filename ? (
-        <Output name={name.trim()} filename={filename} onRestart={home} tablet />
-      ) : (
-      <div className="w-full max-w-lg rounded-[2rem] border border-blue-100 bg-white p-6 shadow-[0_30px_80px_-30px_rgba(37,99,235,0.35)] sm:p-10">
-        <span className="text-xs uppercase tracking-[0.3em] text-blue-600">SlowMo Booth</span>
-        <h1 className="heading-serif mt-4 text-4xl text-slate-900 sm:text-5xl">Guest registration</h1>
-        <p className="mt-3 text-slate-500">Enter your details, then tap Start to begin the recording on the laptop.</p>
-
-        {phase === 'finished' ? (
-          <div className="mt-10 text-center">
-            <p className="text-xl text-slate-900">Recording complete</p>
-            <p className="mt-2 text-slate-500">{error ? 'Please check the laptop for details.' : `${name.trim()}'s video is ready on the laptop.`}</p>
-            {error && <p role="alert" className="mt-4 text-sm text-red-600">{error}</p>}
-            {warning && <p role="alert" className="mt-4 text-sm text-amber-600">{warning}</p>}
-            <button type="button" onClick={() => void home().catch(() => setError('Could not reset both screens. Check the booth connection and try again.'))} className="btn-blue mt-8 w-full">Home</button>
-          </div>
-        ) : (
-          <form onSubmit={submit} className="mt-8 space-y-5">
-            <label className="block text-sm font-medium text-slate-700">
-              Name
-              <input required maxLength={40} autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} disabled={phase !== 'ready'} placeholder="Full name" className="reg-input mt-2" />
-            </label>
-            <label className="block text-sm font-medium text-slate-700">
-              Email
-              <input required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} disabled={phase !== 'ready'} placeholder="you@example.com" className="reg-input mt-2" />
-            </label>
-            <label className="block text-sm font-medium text-slate-700">
-              Phone number
-              <input required type="tel" inputMode="tel" autoComplete="tel" minLength={7} maxLength={20} pattern="[+0-9 ()-]{7,20}" title="Enter a phone number with at least seven digits" value={phone} onChange={(e) => setPhone(e.target.value)} disabled={phase !== 'ready'} placeholder="+91 98765 43210" className="reg-input mt-2" />
-            </label>
-            {error && <p role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-600 ring-1 ring-red-100">{error}</p>}
-            {warning && <p role="alert" className="text-sm text-amber-600">{warning}</p>}
-            <button type="submit" disabled={phase !== 'ready'} className="btn-blue mt-3 w-full">
-              {phase === 'countdown' ? `Starting in ${countdown && countdown > 0 ? countdown : 'a moment'}...` : phase === 'recording' ? 'Recording on laptop…' : phase === 'processing' ? 'Processing video…' : 'Start recording'}
-            </button>
-            {phase === 'countdown' && <p role="status" className="text-center text-5xl font-semibold text-blue-600">{countdown && countdown > 0 ? countdown : 'Go!'}</p>}
-            {phase === 'recording' && <p role="status" className="text-center text-sm text-slate-500">Recording stops automatically after 8 seconds.</p>}
-            {phase === 'processing' && <p role="status" className="text-center text-sm text-slate-500">The laptop is preparing the video.</p>}
+      <div className="w-full max-w-lg rounded-xl border border-blue-100 bg-white p-6 sm:p-10">
+        <p className="text-sm text-blue-600">SlowMo Booth</p>
+        <h1 className="heading-serif mt-3 text-4xl text-slate-900">{phase === 'registering' ? 'Guest registration' : phase === 'arming' ? 'Get ready' : phase === 'recording' ? 'Recording' : 'Ready to capture'}</h1>
+        <p className="mt-3 text-slate-500">{phase === 'registering' ? 'Your recording is saved. Enter your details while your video is prepared.' : 'Tap Capture to start recording. Registration comes afterwards.'}</p>
+        {saved && <p role="status" className="mt-5 text-green-700">Registration saved. Your video link will be emailed when it is ready.</p>}
+        {phase === 'registering' ? (
+          <form onSubmit={register} className="mt-7 space-y-4">
+            {definitions.map(field => <label key={field.key} className="block text-sm font-medium text-slate-700">{field.label}
+              <input name={field.key} type={field.type} required autoComplete="off" maxLength={field.length}
+                min={field.key === 'age' ? 1 : undefined} max={field.key === 'age' ? 120 : undefined} step={field.key === 'age' ? 1 : undefined}
+                inputMode={field.key === 'age' ? 'numeric' : field.key === 'phone' ? 'tel' : field.key === 'email' ? 'email' : 'text'}
+                value={fields[field.key]} onChange={e => setFields(current => ({ ...current, [field.key]: e.target.value }))}
+                disabled={busy} className="reg-input mt-2" />
+            </label>)}
+            {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+            <button type="submit" disabled={busy} className="btn-blue w-full">{busy ? 'Saving...' : 'Register'}</button>
           </form>
-        )}
+        ) : <>
+          {phase === 'arming' && <p role="status" className="mt-8 text-center text-5xl text-blue-600">{Math.max(1, Math.ceil(((session?.countdownEndsAt ?? now) - now) / 1000))}</p>}
+          {phase === 'recording' && <p role="status" className="mt-6 text-slate-600">Recording stops automatically after 8 seconds.</p>}
+          {error && <p role="alert" className="mt-5 text-sm text-red-600">{error}</p>}
+          {phase === 'error' ? <button className="btn-blue mt-7 w-full" onClick={() => void api.resetSession().then(refresh)}>Try again</button>
+            : <button type="button" onClick={() => void capture()} disabled={!session || busy || phase !== 'idle'} className="btn-blue mt-7 w-full">{phase === 'arming' ? 'Starting...' : phase === 'recording' ? 'Recording...' : 'Capture'}</button>}
+        </>}
       </div>
-      )}
     </div>
   );
 }

@@ -11,8 +11,10 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { config } from './config.js';
 import { router, getResetVersion, getTabletCaptureEvent } from './routes.js';
 import { bus, type StatusEvent } from './bus.js';
+import { startSessionDelivery } from './single-session.js';
 
 const app = express();
+startSessionDelivery();
 app.use(cors());
 app.use(express.json());
 app.use('/api', router);

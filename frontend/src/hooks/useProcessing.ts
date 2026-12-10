@@ -16,7 +16,9 @@ const FIRST_MESSAGE = 'Finalizing recording...';
  * 'done'. The elapsed timer measures the REAL processing time: from capture end
  * to ready (it keeps counting even while the guest is on the name screen).
  */
-export function useProcessing() {
+export function useProcessing(captureId: string | null) {
+  const captureIdRef = useRef(captureId);
+  captureIdRef.current = captureId;
   const [status, setStatus] = useState<ProcStatus>('idle');
   const [message, setMessage] = useState(FIRST_MESSAGE);
   const [progress, setProgress] = useState(5);
@@ -29,8 +31,11 @@ export function useProcessing() {
   const timerRef = useRef<number | null>(null);
   const finishedRef = useRef(false);
   const startedRef = useRef(false);
+  const activeIdRef = useRef<string | null>(null);
+  const generationRef = useRef(0);
 
   const teardown = useCallback(() => {
+    generationRef.current++;
     if (wsRef.current) {
       try { wsRef.current.close(); } catch { /* ignore */ }
       wsRef.current = null;
@@ -43,6 +48,7 @@ export function useProcessing() {
     teardown();
     finishedRef.current = false;
     startedRef.current = false;
+    activeIdRef.current = null;
     setStatus('idle');
     setMessage(FIRST_MESSAGE);
     setProgress(5);
@@ -51,11 +57,18 @@ export function useProcessing() {
     setElapsed(0);
   }, [teardown]);
 
-  const start = useCallback(() => {
-    if (startedRef.current) return; // already running or finished for this clip
+  const start = useCallback((id?: string) => {
+    const targetId = id ?? captureIdRef.current;
+    if (!targetId) return;
+    if (startedRef.current && activeIdRef.current === targetId) return;
+    teardown();
+    activeIdRef.current = targetId;
+    const generation = generationRef.current;
+    const current = () => generationRef.current === generation && activeIdRef.current === targetId;
     startedRef.current = true;
     finishedRef.current = false;
     setStatus('processing');
+    setFilename(null);
     setError(null);
     setProgress(5);
     setMessage(FIRST_MESSAGE);
@@ -63,7 +76,7 @@ export function useProcessing() {
 
     const startedAt = Date.now();
     timerRef.current = window.setInterval(() => {
-      setElapsed((Date.now() - startedAt) / 1000);
+      if (current()) setElapsed((Date.now() - startedAt) / 1000);
     }, 100);
 
     const stopTimer = () => {
@@ -71,7 +84,7 @@ export function useProcessing() {
     };
 
     const finish = (file: string) => {
-      if (finishedRef.current) return;
+      if (!current() || finishedRef.current) return;
       finishedRef.current = true;
       stopTimer();
       setProgress(100);
@@ -81,7 +94,7 @@ export function useProcessing() {
     };
 
     const fail = (msg: string) => {
-      if (finishedRef.current) return;
+      if (!current() || finishedRef.current) return;
       finishedRef.current = true;
       stopTimer();
       setError(msg);
@@ -94,6 +107,8 @@ export function useProcessing() {
     ws.onmessage = (evt) => {
       let data: StatusEvent;
       try { data = JSON.parse(evt.data); } catch { return; }
+      if (!current()) return;
+      if (data.captureId !== targetId) return;
       if (data.type === 'status') {
         if (data.message) setMessage(data.message);
         if (typeof data.progress === 'number') setProgress(data.progress);
@@ -106,36 +121,21 @@ export function useProcessing() {
     // A transient socket error isn't fatal on its own — the poll below can still
     // detect completion. We only surface an error via the explicit 'error' event.
 
-    // --- Poll fallback: catch a missed 'done' --------------------------------
-    // Record the latest filename that existed at capture time; once a NEWER one
-    // appears, the render is finished. Guarantees we never hang if the socket
-    // dropped the 'done' event.
-    let baseline: string | null | undefined; // undefined until the first read
-    void (async () => {
-      try {
-        const info = await api.fetchLatest();
-        baseline = info.ok ? info.filename ?? null : null;
-      } catch {
-        baseline = null;
-      }
-    })();
-
-    let polls = 0;
+    // Poll this UUID, never the latest global file from another queued guest.
     const pollLatest = async () => {
+      if (!current()) return;
       pollRef.current = null;
       if (finishedRef.current) return;
-      if (baseline !== undefined) {
-        try {
-          const info = await api.fetchLatest();
-          const current = info.ok ? info.filename ?? null : null;
-          if (current && current !== baseline) { finish(current); return; }
-        } catch { /* keep polling */ }
-      }
-      // Give up after ~5 min so we never poll the booth forever.
-      if (++polls < 100) pollRef.current = window.setTimeout(pollLatest, 3000);
+      try {
+        const capture = await api.fetchCapture(targetId);
+        if (!current()) return;
+        if (capture.renderStatus === 'ready') { finish(capture.filename); return; }
+        if (capture.renderStatus === 'failed') { fail('Your video could not be processed. Please ask the host.'); return; }
+      } catch { /* Retry on local connection recovery. */ }
+      if (current() && !finishedRef.current) pollRef.current = window.setTimeout(pollLatest, 3000);
     };
     pollRef.current = window.setTimeout(pollLatest, 3000);
-  }, []);
+  }, [teardown]);
 
   // Tear everything down if the app unmounts mid-render.
   useEffect(() => () => teardown(), [teardown]);

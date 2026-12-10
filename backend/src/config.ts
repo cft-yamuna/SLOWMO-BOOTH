@@ -8,8 +8,10 @@
 import dotenv from 'dotenv';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 dotenv.config();
+dotenv.config({ path: fileURLToPath(new URL('../../.env', import.meta.url)) });
 
 const platform = process.platform;
 
@@ -182,9 +184,10 @@ export const config = {
   // When SUPABASE_URL + SUPABASE_KEY are set, finished videos are uploaded and
   // the booth QR opens a public guest page with playback and download.
   //   - The bucket must be PUBLIC (so the public file URLs resolve).
-  //   - Use a server-only service_role key to write Storage and booth_videos.
+  //   - Use a server-only service_role key for the dedicated delivery table.
   supabaseUrl: (process.env.SUPABASE_URL || '').replace(/\/$/, ''),
   supabaseKey: process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY || '',
+  supabaseServiceKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
   supabaseBucket: process.env.SUPABASE_BUCKET || 'SLOWMO-BOOTH',
   guestWatchUrl: process.env.GUEST_WATCH_URL || 'https://slowmo-booth-guest-video.vercel.app/watch.html',
 

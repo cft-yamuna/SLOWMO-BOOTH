@@ -4,6 +4,7 @@
  * BACKEND defaults to the page host on port 4000 so the booth works when opened
  * from another device on the LAN, but can be overridden with VITE_BACKEND_URL.
  */
+import type { SessionSnapshot } from './types';
 const envUrl = import.meta.env.VITE_BACKEND_URL as string | undefined;
 
 export const BACKEND =
@@ -56,11 +57,24 @@ export type VideoShareInfo =
   | { shareStatus: 'ready'; shareUrl: string };
 
 export const api = {
-  startRecording(name: string) {
-    return postJson('/api/record/start', { name });
+  startRecording() {
+    return postJson('/api/record/start', { source: 'camera' });
   },
-  startRegisteredRecording(guest: { name: string; email: string; phone: string }): Promise<{ registrationSaved: boolean }> {
-    return postJson('/api/record/start', guest);
+  capture(): Promise<{ session: SessionSnapshot }> {
+    return postJson('/api/record/start', { source: 'tablet' });
+  },
+  async fetchSession(): Promise<SessionSnapshot> {
+    const response = await fetch(`${BACKEND}/api/session`, { cache: 'no-store' });
+    if (!response.ok) throw new Error('Could not reach the booth.');
+    return (await response.json()).session;
+  },
+  registerCapture(id: string, details: { name: string; email: string; phone: string; city: string; age: number }) {
+    return postJson(`/api/session/${encodeURIComponent(id)}/register`, details);
+  },
+  async fetchCapture(id: string): Promise<{ filename: string; renderStatus: string }> {
+    const response = await fetch(`${BACKEND}/api/captures/${encodeURIComponent(id)}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error('Could not read this recording.');
+    return (await response.json()).capture;
   },
   stopRecording() {
     return postJson('/api/record/stop');

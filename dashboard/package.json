@@ -1,0 +1,12 @@
+{
+  "name": "slowmo-delivery-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/preview.mjs"
+  },
+  "devDependencies": { "esbuild": "^0.28.1" }
+}

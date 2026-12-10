@@ -19,7 +19,7 @@ import { finished } from 'node:stream/promises';
 import { config } from './config.js';
 import { bus } from './bus.js';
 import { createSoundtrack } from './music.js';
-import { startVideoShare, videoShareStatus, type GuestRegistration, type VideoShare } from './supabase.js';
+import { videoShareStatus, type VideoShare } from './supabase.js';
 import { attachGoProInput, detachGoProInput, ensureGoProStream, GoProBufferOverflowError, isGoProCapture } from './gopro.js';
 
 // ---------------------------------------------------------------------------
@@ -1075,11 +1075,14 @@ async function addSoundtrack(videoPath: string, sourceDuration: number): Promise
   }
 }
 
-export async function processPipeline(rawPath: string, name: string, registration: GuestRegistration | null = null): Promise<void> {
+export async function processPipeline(rawPath: string, name: string, filename?: string): Promise<ProcessedVideo> {
   const startedAt = performance.now();
   const safe = sanitizeName(name) || 'guest';
-  const outName = `${safe}_${stamp()}.mp4`;
-  const outPath = path.join(videosDir(), outName);
+  const outName = filename ?? `${safe}_${stamp()}.mp4`;
+  const finalPath = path.join(videosDir(), outName);
+  const renderDirectory = path.join(config.tmpDir, 'render');
+  await fs.promises.mkdir(renderDirectory, { recursive: true });
+  const outPath = path.join(renderDirectory, outName);
 
   try {
     bus.processing({ type: 'status', message: 'Finalizing recording...', progress: 5 });
@@ -1125,12 +1128,13 @@ export async function processPipeline(rawPath: string, name: string, registratio
 
     // Mark the video ready and show the Output screen IMMEDIATELY. The Supabase
     // upload runs in the background and the Output screen follows its progress.
+    await fs.promises.rename(outPath, finalPath);
     latest = {
       filename: outName,
       name,
       createdAt: Date.now(),
     };
-    startVideoShare(outName, outPath, { name, registration });
+
 
     console.log(`[process] Video ready in ${((performance.now() - startedAt) / 1000).toFixed(1)}s.`);
     bus.processing({
@@ -1141,15 +1145,15 @@ export async function processPipeline(rawPath: string, name: string, registratio
       name,
     });
 
+    if (!config.keepRaw) fs.promises.unlink(rawPath).catch(() => undefined);
+    return latest;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Processing failed unexpectedly.';
     console.error('[process]', message);
     bus.processing({ type: 'error', message });
-  } finally {
-    // Clean up the raw capture regardless of outcome (unless KEEP_RAW is set).
-    if (!config.keepRaw) {
-      fs.promises.unlink(rawPath).catch(() => undefined);
-    }
+    await fs.promises.unlink(outPath).catch(() => undefined);
+    // Keep the guest's only raw copy on a failed render.
+    throw err;
   }
 }
 

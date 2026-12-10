@@ -1,0 +1,4 @@
+project_id = "slowmo-delivery"
+
+[functions.slowmo-video-email]
+verify_jwt = false

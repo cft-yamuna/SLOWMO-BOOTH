@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import express from 'express';
+import { CaptureStore } from '../src/captures.js';
+
+test('Register saves the captured take without starting another recording', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slowmo-registration-route-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  Object.assign(process.env, { TMP_DIR: dir, SUPABASE_URL: '', SUPABASE_KEY: '', SUPABASE_SERVICE_ROLE_KEY: '', KUKA_ENABLED: 'false', FFMPEG_PATH: 'must-not-open-the-camera' });
+  const captures = new CaptureStore(path.join(dir, 'captures.json'));
+  const capture = captures.create('slowmo-spin');
+  captures.captured(capture.id, path.join(dir, 'raw.mp4'));
+  const { router } = await import('../src/routes.js');
+  const app = express(); app.use(express.json()); app.use('/api', router);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const port = (server.address() as { port: number }).port;
+  const details = { name: 'Nevin', email: 'guest@example.com', phone: '+919876543210', city: 'Kochi', age: 28 };
+  const response = await fetch(`http://127.0.0.1:${port}/api/session/${capture.id}/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(details) });
+  assert.equal(response.status, 200);
+  const body = await response.json(); assert.equal(body.session.phase, 'idle');
+  const persisted = new CaptureStore(path.join(dir, 'captures.json'));
+  assert.equal(persisted.all().length, 1);
+  assert.equal(persisted.get(capture.id)!.city, 'Kochi');
+  assert.equal(persisted.get(capture.id)!.age, 28);
+  const invalid = await fetch(`http://127.0.0.1:${port}/api/session/${capture.id}/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...details, city: '' }) });
+  assert.equal(invalid.status, 400);
+  const health = await (await fetch(`http://127.0.0.1:${port}/api/health`)).json();
+  assert.equal(health.recording, false);
+  assert.equal(health.pendingRenders, 0);
+});

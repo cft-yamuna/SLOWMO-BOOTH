@@ -3,11 +3,12 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "SlowMo Booth backend — controls FFmpeg capture + slow-motion processing.",
+  "description": "SlowMo Booth backend \u2014 controls FFmpeg capture + slow-motion processing.",
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "tsx --test test/*.test.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",
