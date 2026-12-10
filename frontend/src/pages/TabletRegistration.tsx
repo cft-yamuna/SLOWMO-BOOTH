@@ -138,45 +138,45 @@ export default function TabletRegistration() {
   }
 
   return (
-    <div className="flex min-h-full w-full items-center justify-center overflow-y-auto px-4 py-8 sm:px-8">
+    <div className="theme-reg flex min-h-full w-full items-center justify-center overflow-y-auto px-4 py-8 sm:px-8">
       {phase === 'finished' && filename ? (
         <Output name={name.trim()} filename={filename} onRestart={home} tablet />
       ) : (
-      <div className="glass w-full max-w-lg p-6 sm:p-10">
-        <span className="text-xs uppercase tracking-[0.3em] text-gold-light">SlowMo Booth</span>
-        <h1 className="heading-serif mt-4 text-4xl sm:text-5xl">Guest registration</h1>
-        <p className="mt-3 text-white/60">Enter your details, then tap Start to begin the recording on the laptop.</p>
+      <div className="w-full max-w-lg rounded-[2rem] border border-blue-100 bg-white p-6 shadow-[0_30px_80px_-30px_rgba(37,99,235,0.35)] sm:p-10">
+        <span className="text-xs uppercase tracking-[0.3em] text-blue-600">SlowMo Booth</span>
+        <h1 className="heading-serif mt-4 text-4xl text-slate-900 sm:text-5xl">Guest registration</h1>
+        <p className="mt-3 text-slate-500">Enter your details, then tap Start to begin the recording on the laptop.</p>
 
         {phase === 'finished' ? (
           <div className="mt-10 text-center">
-            <p className="text-xl">Recording complete</p>
-            <p className="mt-2 text-white/60">{error ? 'Please check the laptop for details.' : `${name.trim()}'s video is ready on the laptop.`}</p>
-            {error && <p role="alert" className="mt-4 text-sm text-red-200">{error}</p>}
-            {warning && <p role="alert" className="mt-4 text-sm text-amber-200">{warning}</p>}
-            <button type="button" onClick={() => void home().catch(() => setError('Could not reset both screens. Check the booth connection and try again.'))} className="btn-primary mt-8 w-full">Home</button>
+            <p className="text-xl text-slate-900">Recording complete</p>
+            <p className="mt-2 text-slate-500">{error ? 'Please check the laptop for details.' : `${name.trim()}'s video is ready on the laptop.`}</p>
+            {error && <p role="alert" className="mt-4 text-sm text-red-600">{error}</p>}
+            {warning && <p role="alert" className="mt-4 text-sm text-amber-600">{warning}</p>}
+            <button type="button" onClick={() => void home().catch(() => setError('Could not reset both screens. Check the booth connection and try again.'))} className="btn-blue mt-8 w-full">Home</button>
           </div>
         ) : (
           <form onSubmit={submit} className="mt-8 space-y-5">
-            <label className="block text-sm text-white/80">
+            <label className="block text-sm font-medium text-slate-700">
               Name
-              <input required maxLength={40} autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} disabled={phase !== 'ready'} placeholder="Full name" className="mt-2 w-full rounded-2xl border border-white/15 bg-white/5 px-5 py-4 text-base text-white placeholder:text-white/30 outline-none focus:border-gold/60 disabled:opacity-50" />
+              <input required maxLength={40} autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} disabled={phase !== 'ready'} placeholder="Full name" className="reg-input mt-2" />
             </label>
-            <label className="block text-sm text-white/80">
+            <label className="block text-sm font-medium text-slate-700">
               Email
-              <input required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} disabled={phase !== 'ready'} placeholder="you@example.com" className="mt-2 w-full rounded-2xl border border-white/15 bg-white/5 px-5 py-4 text-base text-white placeholder:text-white/30 outline-none focus:border-gold/60 disabled:opacity-50" />
+              <input required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} disabled={phase !== 'ready'} placeholder="you@example.com" className="reg-input mt-2" />
             </label>
-            <label className="block text-sm text-white/80">
+            <label className="block text-sm font-medium text-slate-700">
               Phone number
-              <input required type="tel" inputMode="tel" autoComplete="tel" minLength={7} maxLength={20} pattern="[+0-9 ()-]{7,20}" title="Enter a phone number with at least seven digits" value={phone} onChange={(e) => setPhone(e.target.value)} disabled={phase !== 'ready'} placeholder="+91 98765 43210" className="mt-2 w-full rounded-2xl border border-white/15 bg-white/5 px-5 py-4 text-base text-white placeholder:text-white/30 outline-none focus:border-gold/60 disabled:opacity-50" />
+              <input required type="tel" inputMode="tel" autoComplete="tel" minLength={7} maxLength={20} pattern="[+0-9 ()-]{7,20}" title="Enter a phone number with at least seven digits" value={phone} onChange={(e) => setPhone(e.target.value)} disabled={phase !== 'ready'} placeholder="+91 98765 43210" className="reg-input mt-2" />
             </label>
-            {error && <p role="alert" className="rounded-xl bg-red-950/80 px-4 py-3 text-sm text-red-200">{error}</p>}
-            {warning && <p role="alert" className="text-sm text-amber-200">{warning}</p>}
-            <button type="submit" disabled={phase !== 'ready'} className="btn-primary mt-3 w-full">
+            {error && <p role="alert" className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-600 ring-1 ring-red-100">{error}</p>}
+            {warning && <p role="alert" className="text-sm text-amber-600">{warning}</p>}
+            <button type="submit" disabled={phase !== 'ready'} className="btn-blue mt-3 w-full">
               {phase === 'countdown' ? `Starting in ${countdown && countdown > 0 ? countdown : 'a moment'}...` : phase === 'recording' ? 'Recording on laptop…' : phase === 'processing' ? 'Processing video…' : 'Start recording'}
             </button>
-            {phase === 'countdown' && <p role="status" className="text-center text-5xl text-gold-light">{countdown && countdown > 0 ? countdown : 'Go!'}</p>}
-            {phase === 'recording' && <p role="status" className="text-center text-sm text-white/60">Recording stops automatically after 8 seconds.</p>}
-            {phase === 'processing' && <p role="status" className="text-center text-sm text-white/60">The laptop is preparing the video.</p>}
+            {phase === 'countdown' && <p role="status" className="text-center text-5xl font-semibold text-blue-600">{countdown && countdown > 0 ? countdown : 'Go!'}</p>}
+            {phase === 'recording' && <p role="status" className="text-center text-sm text-slate-500">Recording stops automatically after 8 seconds.</p>}
+            {phase === 'processing' && <p role="status" className="text-center text-sm text-slate-500">The laptop is preparing the video.</p>}
           </form>
         )}
       </div>

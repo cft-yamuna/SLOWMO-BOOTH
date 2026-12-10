@@ -106,7 +106,7 @@ export default function App() {
   }, [step, proc.status, proc.filename]);
 
   return (
-    <div className={`booth-bg h-full w-full ${isTablet ? 'overflow-y-auto' : 'overflow-hidden'}`}>
+    <div className={`h-full w-full ${isTablet ? 'reg-bg text-slate-900 overflow-y-auto' : 'booth-bg overflow-hidden'}`}>
       {isTablet ? <TabletRegistration /> : <>
       {step === 'camera' && (
         <Camera

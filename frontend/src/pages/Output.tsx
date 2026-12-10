@@ -76,9 +76,9 @@ export default function Output({
       <div className={`animate-fade-up flex w-full max-w-6xl flex-col items-center justify-center gap-8 lg:flex-row lg:gap-12 ${tablet ? '' : 'h-full max-h-[94vh]'}`}>
         {/* Portrait video player (9:16) to match the 1080x1920 output, sized by
             screen height. Sits on the LEFT; the details + QR sit to its right. */}
-        <div className={`relative aspect-[9/16] shrink-0 overflow-hidden rounded-[2rem] border border-white/10 bg-black shadow-2xl ${tablet ? 'h-[48vh] sm:h-[60vh]' : 'h-[60vh] lg:h-[82vh]'}`}>
+        <div className={`relative aspect-[9/16] shrink-0 overflow-hidden rounded-[2rem] border bg-black shadow-2xl ${tablet ? 'border-blue-100 h-[48vh] sm:h-[60vh]' : 'border-white/10 h-[60vh] lg:h-[82vh]'}`}>
           {videoError ? (
-            <div className="flex h-full flex-col items-center justify-center p-6 text-center text-white/60">
+            <div className={`flex h-full flex-col items-center justify-center p-6 text-center ${tablet ? 'text-slate-500' : 'text-white/60'}`}>
               <span className="mb-3 text-4xl">😕</span>
               Couldn't load the video.
             </div>
@@ -103,10 +103,10 @@ export default function Output({
             <h2 className="heading-serif text-4xl sm:text-5xl">
               Thank you, <span className="shimmer-text">{name}</span>!
             </h2>
-            <p className="mt-3 text-lg text-white/65">Your slow-motion memory is ready.</p>
+            <p className={`mt-3 text-lg ${tablet ? 'text-slate-600' : 'text-white/65'}`}>Your slow-motion memory is ready.</p>
           </div>
 
-          <div className="flex h-[216px] w-[200px] flex-col items-center justify-center gap-2 rounded-2xl bg-white p-4">
+          <div className={`flex h-[216px] w-[200px] flex-col items-center justify-center gap-2 rounded-2xl bg-white p-4 ${tablet ? 'border border-blue-100 shadow-[0_10px_30px_-15px_rgba(37,99,235,0.4)]' : ''}`}>
             {share.shareStatus === 'pending' && (
               <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-black/65">
                 <div className="h-10 w-10 animate-slow-spin rounded-full border-2 border-black/15 border-t-black/60" />
@@ -156,7 +156,7 @@ export default function Output({
               Home
             </button>
           </div>
-          {resetError && <p role="alert" className="text-sm text-red-200">{resetError}</p>}
+          {resetError && <p role="alert" className={`text-sm ${tablet ? 'text-red-600' : 'text-red-200'}`}>{resetError}</p>}
         </div>
       </div>
     </div>
